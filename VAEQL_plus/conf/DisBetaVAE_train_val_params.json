@@ -19,6 +19,11 @@
   "ql_max_episodes": 100,
   "ql_max_time_steps": 1000,
   "ql_vae_replay_interval": 10,
+  "ql_vae_snapshot_interval": 10,
+  "ql_vae_snapshot_buffer_size": 100,
+  "ql_vae_replay_epochs": 10,
+  "ql_q_convergence_tolerance": 0.001,
+  "ql_global_reward_weight": 0.1,
   "numeric_discount_lambda": 0.5,
   "num_of_q_agents": 4,
   "replay_buffer_size": 10000

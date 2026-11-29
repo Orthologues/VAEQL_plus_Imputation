@@ -310,6 +310,11 @@ class VaeQlConfig(TypedDict):
     ql_epsilon_decay: float # multiplicative decay factor applied each step/episode
     ql_max_time_steps: int # maximum number of time steps per episode for the Q-learning training
     ql_vae_replay_interval: int # completed Q episodes between VAE replay updates
+    ql_vae_snapshot_interval: int # time steps between full-matrix snapshots
+    ql_vae_snapshot_buffer_size: int # maximum number of full-matrix snapshots retained for VAE replay
+    ql_vae_replay_epochs: int # VAE training epochs per scheduled replay update
+    ql_q_convergence_tolerance: float # maximum absolute per-episode Q-table change for early stopping
+    ql_global_reward_weight: float # weight of the reward aggregated from other patient rows; 0 disables it
     ## reward calculation
     ql_local_reward_eta: float # reward coefficient for the local imputation quality (e.g., negative delta of MAE of the same patient compared to the initial imputation for the current state)
     # Shared configs
@@ -371,6 +376,8 @@ class VaeQlConfig(TypedDict):
         - Learning rates/coefficients: 0 < vae_alpha, ql_alpha <= 1; 0 < vae_beta; vae_C >= 0
         - Discount factor: 0 < ql_gamma <= 1
         - Epsilon schedule: 0 < ql_epsilon_start <= 1; 0 <= ql_epsilon_end <= 1; 0 < ql_epsilon_decay <= 1; ql_epsilon_start >= ql_epsilon_end
+        - VAE snapshot interval: ql_vae_snapshot_interval <= ql_max_time_steps
+        - Q convergence tolerance: ql_q_convergence_tolerance > 0; ql_global_reward_weight >= 0
         - Replay Buffer Size: replay_buffer_size >= ql_max_time_steps * num_of_q_agents
         """
         
@@ -397,6 +404,11 @@ class VaeQlConfig(TypedDict):
         ql_max_episodes = union_dict.get("ql_max_episodes")
         ql_max_time_steps = union_dict.get("ql_max_time_steps")
         ql_vae_replay_interval = union_dict.get("ql_vae_replay_interval")
+        ql_vae_snapshot_interval = union_dict.get("ql_vae_snapshot_interval")
+        ql_vae_snapshot_buffer_size = union_dict.get("ql_vae_snapshot_buffer_size")
+        ql_vae_replay_epochs = union_dict.get("ql_vae_replay_epochs")
+        ql_q_convergence_tolerance = union_dict.get("ql_q_convergence_tolerance")
+        ql_global_reward_weight = union_dict.get("ql_global_reward_weight")
         num_of_q_agents = union_dict.get("num_of_q_agents")
         replay_buffer_size = union_dict.get("replay_buffer_size")
         numeric_discount_lambda = validate_numeric_discount_lambda(
@@ -434,9 +446,41 @@ class VaeQlConfig(TypedDict):
             ("ql_max_episodes", ql_max_episodes),
             ("ql_max_time_steps", ql_max_time_steps),
             ("ql_vae_replay_interval", ql_vae_replay_interval),
+            ("ql_vae_snapshot_interval", ql_vae_snapshot_interval),
+            ("ql_vae_snapshot_buffer_size", ql_vae_snapshot_buffer_size),
+            ("ql_vae_replay_epochs", ql_vae_replay_epochs),
             ("num_of_q_agents", num_of_q_agents),
         ]:
             cls._gt_zero(n, v)
+
+        if ql_vae_snapshot_interval > ql_max_time_steps:
+            raise ValueError(
+                "ql_vae_snapshot_interval must be <= ql_max_time_steps; "
+                f"got {ql_vae_snapshot_interval!r} > {ql_max_time_steps!r}."
+            )
+
+        try:
+            ql_q_convergence_tolerance = float(ql_q_convergence_tolerance)
+            ql_global_reward_weight = float(ql_global_reward_weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "ql_q_convergence_tolerance and ql_global_reward_weight "
+                "must be numeric."
+            ) from exc
+
+        if (
+            not math.isfinite(ql_q_convergence_tolerance)
+            or ql_q_convergence_tolerance <= 0
+        ):
+            raise ValueError(
+                "ql_q_convergence_tolerance must be finite and > 0; "
+                f"got {ql_q_convergence_tolerance!r}."
+            )
+        if not math.isfinite(ql_global_reward_weight) or ql_global_reward_weight < 0:
+            raise ValueError(
+                "ql_global_reward_weight must be finite and >= 0; "
+                f"got {ql_global_reward_weight!r}."
+            )
             
         if replay_buffer_size < ql_max_time_steps * num_of_q_agents:
             raise ValueError(f"replay_buffer_size must be >= ql_max_time_steps X num_of_q_agents: {ql_max_time_steps * num_of_q_agents}.")
@@ -475,6 +519,11 @@ class VaeQlConfig(TypedDict):
             ql_max_episodes=ql_max_episodes,
             ql_max_time_steps=ql_max_time_steps,
             ql_vae_replay_interval=ql_vae_replay_interval,
+            ql_vae_snapshot_interval=ql_vae_snapshot_interval,
+            ql_vae_snapshot_buffer_size=ql_vae_snapshot_buffer_size,
+            ql_vae_replay_epochs=ql_vae_replay_epochs,
+            ql_q_convergence_tolerance=ql_q_convergence_tolerance,
+            ql_global_reward_weight=ql_global_reward_weight,
             num_of_q_agents=num_of_q_agents,
             replay_buffer_size=replay_buffer_size,
             numeric_discount_lambda=numeric_discount_lambda,
