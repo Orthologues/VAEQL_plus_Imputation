@@ -308,14 +308,12 @@ class VaeQlConfig(TypedDict):
     ql_epsilon_start: float # starting epsilon for the epsilon-greedy policy (off-policy exploration)
     ql_epsilon_end: float   # final epsilon value after decay
     ql_epsilon_decay: float # multiplicative decay factor applied each step/episode
-    ql_episodes_per_cycle: int # number of episodes for the Q-learning training per "Ensemble Cycle of Q-agent-reinforced VAE models" 
     ql_max_time_steps: int # maximum number of time steps per episode for the Q-learning training
     ql_vae_replay_interval: int # completed Q episodes between VAE replay updates
     ## reward calculation
     ql_local_reward_eta: float # reward coefficient for the local imputation quality (e.g., negative delta of MAE of the same patient compared to the initial imputation for the current state)
     # Shared configs
     num_of_q_agents: int # number of Q-learning agents to train in parallel (with shared experience replay buffer)
-    vaeql_cycles: int # number of "Ensemble Cycles of Q-agent-reinforced VAE models" to run; each cycle consists of training num_of_q_agents in parallel with shared experience replay, then retraining the VAEs on the public replay buffer (experience), then ensemble of the VAEs into one "consensus model" for the next cycle
     replay_buffer_size: int # maximum size of the experience replay buffer (must be >= ql_max_time_steps * num_of_q_agents to allow for at least one full episode per agent in the buffer)
     numeric_discount_lambda: float  # shared absolute-exponential numeric discount; default 0.5
     device: Any = _resolve_device()

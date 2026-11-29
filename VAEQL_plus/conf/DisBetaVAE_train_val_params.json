@@ -18,7 +18,7 @@
   "ql_epsilon_decay": 0.995,
   "ql_max_episodes": 100,
   "ql_max_time_steps": 1000,
-  "ql_vae_replay_interval": 5,
+  "ql_vae_replay_interval": 10,
   "numeric_discount_lambda": 0.5,
   "num_of_q_agents": 4,
   "replay_buffer_size": 10000
