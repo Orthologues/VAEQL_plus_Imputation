@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fold-isolated grid-halving search for the disentangled beta-VAE."""
+"""Fold-isolated beta/C cross-validation search for the disentangled beta-VAE."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from VAEQL_plus.conf.config import (
     DEFAULT_CONVERGENCE_TOLERANCE,
     DEFAULT_NUMERIC_DISCOUNT_LAMBDA,
     DisentangledBetaVaeTuningConfig,
+    _validate_beta_range,
     _validate_convergence_tolerance,
     _validate_granularity,
     _validate_k_folds,
@@ -488,6 +489,69 @@ def iterative_halving_search(
     return best_global
 
 
+def linear_beta_search(
+    config: Dict[str, Any],
+    data_full: np.ndarray,
+    data_missing_nan: np.ndarray,
+    data_X_mask: np.ndarray,
+    feature_specs: Sequence[OrderedFeature],
+) -> Dict[str, Any]:
+    """Evaluate an equally spaced beta grid while holding capacity C fixed."""
+    X_ref = np.asarray(data_full, dtype=np.float32)
+    X_in = np.asarray(data_missing_nan, dtype=np.float32)
+    source_mask = np.asarray(data_X_mask, dtype=np.int8)
+    feat_type_dict = config.get("features_type_dict")
+    if feat_type_dict is None:
+        raise KeyError("Missing required config key: `features_type_dict`.")
+    _validate_aligned_data(X_ref, X_in, source_mask, feature_specs, feat_type_dict)
+    if len(X_in) < 100:
+        raise ValueError(
+            f"Input data must contain at least 100 rows for cross-validation; got {len(X_in)}."
+        )
+
+    beta_min, beta_max = config["beta_range"]
+    fixed_C = float(config["fixed_C"])
+    beta_grid = np.linspace(
+        beta_min,
+        beta_max,
+        num=int(config["beta_grid_points"]),
+        dtype=np.float64,
+    )
+    print(
+        f"[Linear beta search] evaluating {len(beta_grid)} equally spaced beta values "
+        f"over [{beta_min}, {beta_max}] at fixed C={fixed_C}"
+    )
+
+    # Keep candidate-level parallelism bounded as the grid may be much larger
+    # than the four corners evaluated by one beta-C halving round.
+    results: list[dict[str, Any]] = []
+    for start in range(0, len(beta_grid), 4):
+        candidates = [
+            (float(beta), fixed_C)
+            for beta in beta_grid[start : start + 4]
+        ]
+        results.extend(
+            _run_candidates_parallel(
+                candidates,
+                config,
+                X_ref,
+                X_in,
+                source_mask,
+                feature_specs,
+            )
+        )
+
+    best_candidate = min(
+        results,
+        key=lambda result: (result["score"], result["beta"]),
+    )
+    print(
+        f"[Linear beta search done] best beta={best_candidate['beta']}, "
+        f"fixed C={fixed_C}, score={best_candidate['score']}"
+    )
+    return best_candidate
+
+
 def build_cv_matrices(
     preprocessed_dir: Path,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[OrderedFeature, ...], Dict[str, Any]]:
@@ -547,6 +611,7 @@ def build_cv_matrices(
 def load_and_patch_cv_config(
     cv_config_path: Path,
     results_path: Path,
+    search_mode_override: str | None = None,
 ) -> Dict[str, Any]:
     with open(cv_config_path, "r", encoding="utf-8") as f:
         config: Dict[str, Any] = json.load(f)
@@ -561,15 +626,25 @@ def load_and_patch_cv_config(
         **config,
     }
     config["results_path"] = str(results_path)
+    search_mode = search_mode_override or config.get("search_mode", "beta_c_halving")
+    if not isinstance(search_mode, str) or search_mode not in {
+        "beta_c_halving",
+        "beta_only_linear",
+    }:
+        raise ValueError(
+            "search_mode must be 'beta_c_halving' or 'beta_only_linear'."
+        )
+    config["search_mode"] = search_mode
 
     required = [
         "beta_range",
-        "C_range",
         "learning_rate",
         "batch_size",
         "recycles",
         "k_folds",
     ]
+    if search_mode == "beta_c_halving":
+        required.append("C_range")
     missing = [key for key in required if key not in config]
     if missing:
         raise KeyError(f"cv config missing required keys: {missing!r}")
@@ -582,12 +657,39 @@ def load_and_patch_cv_config(
             "halving_epoch_budgets must contain [first_eval_epochs, max_epochs, eval_interval]."
         )
     config["halving_epoch_budgets"] = tuple(budgets)
-    config["beta_range"], config["C_range"] = _validate_search_ranges(
-        config["beta_range"], config["C_range"]
-    )
-    config["granularity"] = _validate_granularity(
-        config.get("granularity", CV_BETA_C_TUNING_PARAMS["granularity"])
-    )
+    config["beta_range"] = _validate_beta_range(config["beta_range"])
+    if search_mode == "beta_c_halving":
+        _, config["C_range"] = _validate_search_ranges(
+            config["beta_range"], config["C_range"]
+        )
+        config["granularity"] = _validate_granularity(
+            config.get("granularity", CV_BETA_C_TUNING_PARAMS["granularity"])
+        )
+    else:
+        raw_fixed_C = config.get("fixed_C", 0.0)
+        if isinstance(raw_fixed_C, bool):
+            raise ValueError("fixed_C must be a finite value >= 0.")
+        try:
+            fixed_C = float(raw_fixed_C)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("fixed_C must be a finite value >= 0.") from exc
+        if not math.isfinite(fixed_C) or fixed_C < 0:
+            raise ValueError("fixed_C must be a finite value >= 0.")
+        config["fixed_C"] = fixed_C
+        raw_grid_points = config.get("beta_grid_points", 25)
+        try:
+            numeric_grid_points = float(raw_grid_points)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("beta_grid_points must be an integer >= 2.") from exc
+        if (
+            isinstance(raw_grid_points, bool)
+            or not math.isfinite(numeric_grid_points)
+            or not numeric_grid_points.is_integer()
+            or numeric_grid_points < 2
+        ):
+            raise ValueError("beta_grid_points must be an integer >= 2.")
+        beta_grid_points = int(numeric_grid_points)
+        config["beta_grid_points"] = beta_grid_points
     imputation_count_key = next(
         (key for key in ("num_imputations", "N", "m") if key in config),
         None
@@ -618,7 +720,7 @@ def load_and_patch_cv_config(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Step2 beta/C grid-halving CV tuner")
+    parser = argparse.ArgumentParser(description="Step2 beta/C cross-validation tuner")
     parser.add_argument(
         "--preprocessed_dir",
         type=Path,
@@ -629,6 +731,12 @@ def parse_args() -> argparse.Namespace:
         "--cv_config",
         type=Path,
         default=DisentangledBetaVaeTuningConfig.default_cv_beta_C_tuning_config_path(),
+    )
+    parser.add_argument(
+        "--search-mode",
+        choices=("beta_c_halving", "beta_only_linear"),
+        default=None,
+        help="Use beta-C halving or a linear beta grid at fixed C (default C=0).",
     )
     step_dir = REPO_ROOT / "VAEQL_plus" / "step2_beta_C_tuning"
     parser.add_argument("--results_path", type=Path, default=step_dir / "beta_C_halving.csv")
@@ -647,11 +755,17 @@ def main() -> None:
     config = load_and_patch_cv_config(
         cv_config_path=args.cv_config,
         results_path=args.results_path,
+        search_mode_override=args.search_mode,
     )
     config["features_type_dict"] = feat_type_dict
     config["ordered_feature_specs"] = feature_specs
 
-    best_candidate = iterative_halving_search(
+    search_function = (
+        linear_beta_search
+        if config["search_mode"] == "beta_only_linear"
+        else iterative_halving_search
+    )
+    best_candidate = search_function(
         config=config,
         data_full=X_ref,
         data_missing_nan=X_in,
@@ -660,12 +774,18 @@ def main() -> None:
     )
     ## MARK
     summary = {
+        "search_mode": str(config["search_mode"]),
         "best_beta": float(best_candidate["beta"]),
         "best_C": float(best_candidate["C"]),
         "best_score": float(best_candidate["score"]),
         "halving_metric": str(best_candidate["metric"]),
         "halving_metric_weights": best_candidate["metric_weights"],
         "num_imputations": int(config["num_imputations"]),
+        "beta_grid_points": (
+            int(config["beta_grid_points"])
+            if config["search_mode"] == "beta_only_linear"
+            else None
+        ),
         "results_path": str(args.results_path),
         "validation_amputation_counts": {
             "mean_type3_cells_per_fold": best_candidate["mean_type3_cells_per_fold"],

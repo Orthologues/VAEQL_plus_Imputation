@@ -6,6 +6,7 @@
 
 ## Updated Hyperparameter Search Flow
 - Entry point: `python -m VAEQL_plus.step2_beta_C_tuning.fine_tuner` runs a 4-corner halving search over $(\beta, C)$ ranges, parallelizing candidates across GPUs/CPUs. The default CV-config path is resolved through `VAEQL_plus.conf.config.DisentangledBetaVaeTuningConfig`.
+- For a beta-only experiment, pass `--search-mode beta_only_linear`; Step 2 evaluates `beta_grid_points` equally spaced values while holding `fixed_C` constant (default $C=0$). The default mode remains beta--$C$ halving.
 - Each halving iteration evaluates the four current corners via `run_candidate_cv` (full $K$-fold CV with early stopping) and shrinks the search box toward the winning corner until both spans are within `granularity * original_span`.
 - Epoch budgets come from `halving_epoch_budgets=[start_val, max_val, step_size]`: the first validation happens after `start_val` epochs, later validations advance by `step_size`, and training stops at `max_val`. Fallback remains `epoch_chunk`/`max_epochs` when budgets are absent. Convergence uses `convergence_tolerance` (finite and at least `1e-4`; default `1e-3`) and `convergence_patience`.
 - Metrics are logged to `beta_analysis.csv` for every fold/epoch chunk; the selected $(\beta, C)$ and CV score are written to `best_beta_C_summary.json`. Step 2 does not refit or export a model checkpoint; downstream Step 3 trains its own model using the selected parameters.

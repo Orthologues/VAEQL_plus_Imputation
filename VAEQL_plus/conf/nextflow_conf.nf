@@ -16,18 +16,16 @@ nextflow.enable.dsl=2
  *   preprocessed_bundle/missingness_mask.npy
  * The feature-spec JSON is a list of {name, feat_type, base_feat} records;
  * mask columns must match the CSV columns and rows must retain the same order.
- * Step 2 emits only beta/C tuning results. Step 3 is still an explicit adapter
- * because a DRL entry point is not present in the repository yet; it receives
- * the tuning results and initializes its own gradient, Q-table, model,
- * configuration, and evaluation artifact directories.
+ * Step 2 emits beta/C tuning results and passes the Step 1 bundle to Step 3.
+ * Step 3 trains its own VAE and sparse Q-table and exports the completed data,
+ * retained draws, model, configuration, and Q-learning history.
  *
  * Example AWS launch, after supplying a deployment config and commands:
  *   nextflow run VAEQL_plus/conf/nextflow_conf.nf \
  *     -c VAEQL_plus/conf/nextflow_aws.conf \
  *     --reference_pds_mount /mnt/pds/trial.csv \
  *     --phase1_manifest_uri s3://bucket/metadata/trial.json \
- *     --step1_command 'python -m <approved_step1_entrypoint>' \
- *     --step3_command 'python -m <approved_step3_entrypoint>'
+ *     --step1_command 'python -m <approved_step1_entrypoint>'
  */
 
 params.run_id                 = 'local-run'
@@ -37,13 +35,14 @@ params.phase1_manifest_uri    = null
 params.model_name             = 'mistralai/Ministral-8B-Instruct-2410'
 params.python                 = 'python'
 params.cv_config              = "${projectDir}/CV_beta_C_tuning_params.json"
+params.training_config        = "${projectDir}/DisBetaVAE_train_val_params.json"
 params.publish_dir            = "${projectDir}/runs/nextflow_outputs"
 
 // These defaults make local graph validation possible; production uses awsbatch.
 params.executor               = 'awsbatch'
 params.batch_queue            = 'CHANGE_ME'
 params.step1_command          = null
-params.step3_command          = null
+params.step3_command          = "${params.python} -m VAEQL_plus.step3_training_and_imputation.prototype"
 
 params.step0_cpus             = 4
 params.step0_memory           = '32 GB'
@@ -184,7 +183,7 @@ process STEP2_BETA_C_TUNING {
     path cv_config
 
     output:
-    tuple val(run_id), val(reference_pds), path('beta_analysis.csv'), path('best_beta_C_summary.json'), emit: tuning_artifacts
+    tuple val(run_id), val(reference_pds), path('preprocessed_bundle'), path('beta_analysis.csv'), path('best_beta_C_summary.json'), emit: tuning_artifacts
 
     stub:
     """
@@ -224,44 +223,40 @@ process STEP3_DRL_TRAINING {
     publishDir params.publish_dir, mode: 'copy', overwrite: true
 
     input:
-    tuple val(run_id), val(reference_pds), path('beta_analysis.csv'), path('best_beta_C_summary.json')
+    tuple val(run_id), val(reference_pds), path('preprocessed_bundle'), path('beta_analysis.csv'), path('best_beta_C_summary.json')
+    path training_config
+    path cv_config
 
     output:
-    tuple val(run_id), path('final_model'), path('run_config'), path('evaluation'), path('gradients'), path('q_tables'), emit: final_artifacts
+    tuple val(run_id), path('final_model'), path('run_config'), path('evaluation'), path('q_tables'), path('imputations'), emit: final_artifacts
 
     stub:
     """
-    mkdir -p final_model run_config evaluation gradients q_tables
+    mkdir -p final_model run_config evaluation q_tables imputations
     touch final_model/model.pt
     printf '{}\\n' > run_config/config.json
-    printf '{}\\n' > evaluation/evaluation_statistics.json
+    printf '{}\\n' > evaluation/q_learning_summary.json
+    touch q_tables/q_table.pt imputations/completed.npy
     """
 
     script:
-    if (!params.step3_command) {
-        throw new IllegalArgumentException(
-            'params.step3_command is required because the Step 3 DRL entry point is not present yet'
-        )
-    }
     """
     set -euo pipefail
     test -f ${shell_quote(reference_pds)}
     test -s beta_analysis.csv
     test -s best_beta_C_summary.json
-    mkdir -p final_model run_config evaluation gradients q_tables
-
     ${params.step3_command} \
-        --reference-pds ${shell_quote(reference_pds)} \
-        --gradients-dir gradients \
-        --q-tables-dir q_tables \
+        --preprocessed-dir preprocessed_bundle \
         --beta-summary best_beta_C_summary.json \
+        --training-config ${training_config} \
+        --cv-config ${cv_config} \
         --output-dir .
 
     test -d final_model
     test -d run_config
-    test -s evaluation/evaluation_statistics.json
-    test -d gradients
-    test -d q_tables
+    test -s evaluation/q_learning_summary.json
+    test -s q_tables/q_table.pt
+    test -s imputations/completed.npy
     """
 }
 
@@ -275,9 +270,6 @@ workflow {
     }
     if (!params.step1_command) {
         error 'step1_command is required for the preliminary Step 1 adapter'
-    }
-    if (!params.step3_command) {
-        error 'step3_command is required for the preliminary Step 3 adapter'
     }
 
     def metadata_uris = params.metadata_uris instanceof List
@@ -298,5 +290,6 @@ workflow {
     cv_config = channel.value(file(params.cv_config, checkIfExists: true))
     tuning = STEP2_BETA_C_TUNING(preprocessed, cv_config)
 
-    STEP3_DRL_TRAINING(tuning)
+    training_config = channel.value(file(params.training_config, checkIfExists: true))
+    STEP3_DRL_TRAINING(tuning, training_config, cv_config)
 }

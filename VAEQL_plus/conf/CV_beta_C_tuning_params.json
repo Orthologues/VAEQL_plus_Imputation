@@ -1,7 +1,10 @@
 {
+  "search_mode": "beta_c_halving",
   "beta_range": [0.1, 2.5],
   "C_range": [0, 30],
   "granularity": 0.01,
+  "fixed_C": 0.0,
+  "beta_grid_points": 25,
   "halving_epoch_budgets": [30, 300, 30],
   "convergence_tolerance": 0.001,
   "convergence_patience": 5,
