@@ -29,13 +29,15 @@ and ordinal features use likelihood-equivalent grouped losses/heads. That makes 
 #### TODOs:
 a. We should keep the current norm of my code since it is not supposed to be `HIVAE` plus Q-learning, and my current hybrid type-aware reconstruction objective for heterogeneous feature types is defensible. Modify the comments to clarify my method <b>(SOLVED)</b>.
 
-b. Formalize and, if needed, restructure the existing halving search for $(\beta, C)$ in `VAEQL_plus/step2_beta_C_tuning` as the seamless pre-training fine-tuning stage between Step 0 (Ministral-8B/14B-empowered feature-type assignment), Step 2 (type-aware preprocessing), and Step 3 ($\beta$-DVAE and Q-learning training). Before requesting a code restructure, provide a clear LaTeX pseudo-algorithm block in `VAEQL_plus/step2_beta_C_tuning/codex_pseudo_code.tex` that defines the inputs, corner candidates, cross-validation score, epoch budgets, convergence rule, selected-parameter summary output, and failure behavior. Step 2 does not export a final model checkpoint; Step 3 trains its own model from the selected $\beta$ and $C$. Use that pseudo-algorithm as the implementation contract for the refactor rather than relying on an informal description. <b>(TODO)</b>
+b. Formalize and, if needed, restructure the existing halving search for $(\beta, C)$ in `VAEQL_plus/step2_beta_C_tuning` as the seamless pre-training fine-tuning stage between Step 0 (feature-type assignment using an open-weight, token-efficient language model such as Ministral 3 8B), Step 2 (type-aware preprocessing), and Step 3 ($\beta$-DVAE and Q-learning training). Before requesting a code restructure, provide a clear LaTeX pseudo-algorithm block in `VAEQL_plus/step2_beta_C_tuning/codex_pseudo_code.tex` that defines the inputs, corner candidates, cross-validation score, epoch budgets, convergence rule, selected-parameter summary output, and failure behavior. Step 2 does not export a final model checkpoint; Step 3 trains its own model from the selected $\beta$ and $C$. Use that pseudo-algorithm as the implementation contract for the refactor rather than relying on an informal description. <b>(TODO)</b>
 
 c. Complete and validate the Step 0 scaffold under
-`VAEQL_plus/step0_SLM_metadata_profiling` as an AWS Batch GPU job. The default
-SLM is `mistralai/Ministral-8B-Instruct-2410`. The job definition must request
-the required GPU resources. The job reads the raw PDS CSV/JSON input and an
-explicit allowlist of approved non-raw metadata files from SSE-C-protected S3
+`VAEQL_plus/step0_agentic_metadata_profiling` as an AWS Batch worker calling
+Bedrock Converse with an open-weight, token-efficient language model such as
+Ministral 3 8B (`mistral.ministral-3-8b-instruct`). UCloud receives a
+metadata bundle prepared separately by the local Codex CLI. The Batch job
+reads the raw PDS input and an explicit allowlist of approved metadata files
+from SSE-C-protected S3
 using the Base64-encoded 32-byte customer key. It shall build a sanitized Pandas metadata summary of the raw table and combine it with the approved non-raw metadata bundle for SLM profiling. The SLM shall return feature profiles, and the job shall write a versioned manifest containing the required mappings, missing-value codes, evidence, and, where available, provenance URIs or DOIs.
 
 d. Add a smaller HIVAE-style likelihood-native ablation if time permits <b>(TODO)</b>. Here, likelihood-native means that each decoder head outputs feature-family distribution parameters and trains with negative log-likelihood on the corresponding scale. For example, an explicit Poisson count head would output a positive rate `lambda(z)` and optimize `-log Poisson(x; lambda(z))`, while an explicit log-normal positive-continuous head would output `mu(z)` and positive `sigma(z)` and optimize `-log LogNormal(x; mu(z), sigma(z))`. This differs from the current transformed-space approach, where count and positive-continuous features are reconstructed as processed common-space values rather than explicit Poisson/log-normal decoder likelihoods.

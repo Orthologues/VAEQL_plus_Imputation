@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__methods__ = ["iterative_halving_search"]
+__methods__ = ["iterative_halving_search", "linear_beta_search"]
 __all__ = __methods__
 
 

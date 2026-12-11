@@ -19,7 +19,7 @@
 # - Ordinal features: Ordinal logit-model (unary encoding, then monotone cumulative logits in $\beta$-DVAE reconstruction)
 #   reconstructed with grouped threshold-wise binary losses after the softplus-gap ordered-logit transform;
 #   this enforces monotone cumulative probabilities for feat-ge_* columns.
-# - Binary features: Bernoulli distribution (numeric-coded values stay in {0, 1}; string categories map to canonical {0, 1} codes)
+# - Binary features: Bernoulli distribution (numeric-coded values stay in {0, 1}; declared string labels map to {0, 1} codes)
 # - Categorical features: Categorical distribution (one-hot encoding, pre-activated transform as logits, then applied with Gumbel-Softmax activation to add more stochasticity compared to Vanilla-Softmax)
 #########################################################
 
@@ -301,7 +301,7 @@ class FeaturePreprocessor:
     # Distribution: Bernoulli (binary features)
     # Transform stage here: explicit branch by observed data representation.
     # - Numeric-coded binaries map to {0, 1}
-    # - String-coded binaries map their sorted canonical labels to {0, 1}
+    # - String-coded binaries map their sorted declared labels to {0, 1}
     # This keeps the preprocessed matrix numeric for amputation and tensorization.
     def _transform_binary(self, bi_feats: Dict[str, Set[str]], spark: bool = False) -> Tuple[DataFrame, Dict[str, List[str]]]:
         cols = sorted(bi_feats.keys())

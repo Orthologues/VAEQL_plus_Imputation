@@ -1,49 +1,51 @@
 nextflow.enable.dsl=2
 
 /*
- * Preliminary Step 0 -> Step 3 VAEQL workflow.
+ * `agentic_mode` selects Bedrock profiling (Step 0) or an externally prepared
+ * Codex/Claude Code metadata bundle (start at Step 1). `params.executor`
+ * labels the deployment target (awsbatch, ucloud, or other). Deployment
+ * configs select the actual Nextflow process executor: AWS Batch for AWS,
+ * local for UCloud, and a user-supplied config for other targets.
+ * The deployment target does not select the profiling agent.
  *
- * The AWS Batch deployment profile must provide the Batch queue, workDir,
- * region, container/job-definition settings, and the read-only S3 Mountpoint
- * volume. This workflow keeps the mounted PDS reference as a `val` input so
- * Nextflow does not stage or copy that reference through a `path` channel.
+ * AWS workers read the raw table from SSE-C S3. Only the metadata bundle
+ * travels from Step 0 to Step 1. UCloud reads the table from mounted storage.
  *
  * Artifact directories are ordinary `path` outputs and therefore travel
- * between processes through Dataflow Channels. The Step 1 command must serialize:
+ * between processes through Dataflow Channels. Step 1 serializes:
  *   preprocessed_bundle/preprocessed.csv
  *   preprocessed_bundle/feature_dict.json
  *   preprocessed_bundle/ordered_feature_specs.json
  *   preprocessed_bundle/missingness_mask.npy
  * The feature-spec JSON is a list of {name, feat_type, base_feat} records;
  * mask columns must match the CSV columns and rows must retain the same order.
- * Step 2 emits only beta/C tuning results. Step 3 is still an explicit adapter
- * because a DRL entry point is not present in the repository yet; it receives
- * the tuning results and initializes its own gradient, Q-table, model,
- * configuration, and evaluation artifact directories.
+ * Step 2 emits beta/C tuning results and passes the Step 1 bundle to Step 3.
+ * Step 3 trains its own VAE and sparse Q-table and exports the completed data,
+ * retained draws, model, configuration, and Q-learning history.
  *
- * Example AWS launch, after supplying a deployment config and commands:
- *   nextflow run VAEQL_plus/conf/nextflow_conf.nf \
- *     -c VAEQL_plus/conf/nextflow_aws.conf \
- *     --reference_pds_mount /mnt/pds/trial.csv \
- *     --phase1_manifest_uri s3://bucket/metadata/trial.json \
- *     --step1_command 'python -m <approved_step1_entrypoint>' \
- *     --step3_command 'python -m <approved_step3_entrypoint>'
+ * See README.md for launch commands for both deployments.
  */
 
 params.run_id                 = 'local-run'
-params.reference_pds_mount    = null
+params.agentic_mode           = 'bedrock' // bedrock, codex, or claude_code
+params.reference_pds          = null
 params.metadata_uris          = []
 params.phase1_manifest_uri    = null
-params.model_name             = 'mistralai/Ministral-8B-Instruct-2410'
+params.step0_metadata_dir     = null
+params.aws_region             = 'eu-central-1'
+params.model_name             = 'mistral.ministral-3-8b-instruct'
 params.python                 = 'python'
+params.device                 = null // required CLI value: cpu or gpu
 params.cv_config              = "${projectDir}/CV_beta_C_tuning_params.json"
+params.training_config        = "${projectDir}/DisBetaVAE_train_val_params.json"
 params.publish_dir            = "${projectDir}/runs/nextflow_outputs"
 
-// These defaults make local graph validation possible; production uses awsbatch.
-params.executor               = 'awsbatch'
-params.batch_queue            = 'CHANGE_ME'
-params.step1_command          = null
-params.step3_command          = null
+// AWS Batch is the default deployment target; profiles can select UCloud or other.
+params.executor               = 'awsbatch' // deployment target: awsbatch, ucloud, or other
+params.batch_queue            = 'CHANGE_ME' // placeholder here
+params.missing_mechanism      = 'MAR'
+params.missing_rate           = 0.20
+params.step3_command          = "${params.python} -m VAEQL_plus.step3_training_and_imputation.prototype"
 
 params.step0_cpus             = 4
 params.step0_memory           = '32 GB'
@@ -65,15 +67,12 @@ def shell_quote(value) {
 }
 
 
-process STEP0_SLM_METADATA_PROFILING {
+process STEP0_BEDROCK_METADATA_PROFILING {
     tag "${run_id}:step0"
-    label 'vaeql_gpu'
-    executor params.executor
     queue params.batch_queue
     cpus params.step0_cpus
     memory params.step0_memory
     time params.step0_time
-    accelerator 1
     errorStrategy 'terminate'
     maxRetries 0
 
@@ -87,43 +86,35 @@ process STEP0_SLM_METADATA_PROFILING {
     """
     mkdir -p phase1
     printf '{}\\n' > phase1/manifest.json
-    printf 's3://stub/phase1/manifest.json\\n' > phase1/manifest_uri.txt
+    printf '{}\\n' > phase1/feature_types.json
     """
 
     script:
-    if (!reference_pds.toString().startsWith('/')) {
-        throw new IllegalArgumentException(
-            'reference_pds_mount must be an absolute AWS S3 Mountpoint path'
-        )
-    }
     def metadata_args = (metadata_uris ?: []).collect { "--metadata-uri ${shell_quote(it)}" }.join(' ')
-    def metadata_suffix = metadata_args ? " \\\n        ${metadata_args}" : ''
     """
     set -euo pipefail
-    test -f ${shell_quote(reference_pds)}
     mkdir -p phase1
 
-    ${params.python} -m VAEQL_plus.step0_SLM_metadata_profiling.feature_type_profiling \
-        --input-path ${shell_quote(reference_pds)} \
+    ${params.python} -m VAEQL_plus.step0_agentic_metadata_profiling.bedrock_profiling \
+        --input-uri ${shell_quote(reference_pds)} \
         --output-uri ${shell_quote(phase1_manifest_uri)} \
         --manifest-path phase1/manifest.json \
-        --model-name ${shell_quote(model_name)}${metadata_suffix}
+        --feature-types-path phase1/feature_types.json \
+        --region-name ${shell_quote(params.aws_region)} \
+        --model-name ${shell_quote(model_name)} ${metadata_args}
 
-    printf '%s\\n' ${shell_quote(phase1_manifest_uri)} > phase1/manifest_uri.txt
     test -s phase1/manifest.json
+    test -s phase1/feature_types.json
     """
 }
 
 
 process STEP1_PREPROCESSING {
     tag "${run_id}:step1"
-    label 'vaeql_gpu'
-    executor params.executor
     queue params.batch_queue
     cpus params.step1_cpus
     memory params.step1_memory
     time params.step1_time
-    accelerator 1
     errorStrategy 'terminate'
     maxRetries 0
 
@@ -143,20 +134,18 @@ process STEP1_PREPROCESSING {
     """
 
     script:
-    if (!params.step1_command) {
-        throw new IllegalArgumentException(
-            'params.step1_command is required because Step 1 has no stable CLI entry point yet'
-        )
-    }
     """
     set -euo pipefail
-    test -f ${shell_quote(reference_pds)}
     test -s phase1/manifest.json
+    test -s phase1/feature_types.json
     mkdir -p preprocessed_bundle
 
-    ${params.step1_command} \
-        --reference-pds ${shell_quote(reference_pds)} \
-        --phase1-dir phase1 \
+    ${params.python} -m VAEQL_plus.step1_preprocessing.cli \
+        --input-csv ${shell_quote(reference_pds)} \
+        --aws-region ${shell_quote(params.aws_region)} \
+        --feature-types-json phase1/feature_types.json \
+        --missing-mechanism ${shell_quote(params.missing_mechanism)} \
+        --missing-rate ${shell_quote(params.missing_rate)} \
         --output-dir preprocessed_bundle
 
     test -s preprocessed_bundle/preprocessed.csv
@@ -169,13 +158,11 @@ process STEP1_PREPROCESSING {
 
 process STEP2_BETA_C_TUNING {
     tag "${run_id}:step2"
-    label 'vaeql_gpu'
-    executor params.executor
     queue params.batch_queue
     cpus params.step2_cpus
     memory params.step2_memory
     time params.step2_time
-    accelerator 1
+    accelerator (params.device == 'gpu' ? 1 : null)
     errorStrategy 'terminate'
     maxRetries 0
 
@@ -184,7 +171,7 @@ process STEP2_BETA_C_TUNING {
     path cv_config
 
     output:
-    tuple val(run_id), val(reference_pds), path('beta_analysis.csv'), path('best_beta_C_summary.json'), emit: tuning_artifacts
+    tuple val(run_id), val(reference_pds), path('preprocessed_bundle'), path('beta_analysis.csv'), path('best_beta_C_summary.json'), emit: tuning_artifacts
 
     stub:
     """
@@ -194,13 +181,14 @@ process STEP2_BETA_C_TUNING {
 
     script:
     // Step 2 consumes X0, Phi, M, and the feature schema from Step 1 directly.
+    def device_env = params.device == 'cpu' ? 'CUDA_VISIBLE_DEVICES="" ' : ''
     """
     set -euo pipefail
     test -s preprocessed_bundle/preprocessed.csv
     test -s preprocessed_bundle/feature_dict.json
     test -s preprocessed_bundle/ordered_feature_specs.json
     test -s preprocessed_bundle/missingness_mask.npy
-    VAEQL_MAX_CPU_WORKERS=${task.cpus} \
+    ${device_env}VAEQL_MAX_CPU_WORKERS=${task.cpus} \
     ${params.python} -m VAEQL_plus.step2_beta_C_tuning.fine_tuner \
         --preprocessed_dir preprocessed_bundle \
         --cv_config ${cv_config} \
@@ -212,91 +200,121 @@ process STEP2_BETA_C_TUNING {
 
 process STEP3_DRL_TRAINING {
     tag "${run_id}:step3"
-    label 'vaeql_gpu'
-    executor params.executor
     queue params.batch_queue
     cpus params.step3_cpus
     memory params.step3_memory
     time params.step3_time
-    accelerator 1
+    accelerator (params.device == 'gpu' ? 1 : null)
     errorStrategy 'terminate'
     maxRetries 0
     publishDir params.publish_dir, mode: 'copy', overwrite: true
 
     input:
-    tuple val(run_id), val(reference_pds), path('beta_analysis.csv'), path('best_beta_C_summary.json')
+    tuple val(run_id), val(reference_pds), path('preprocessed_bundle'), path('beta_analysis.csv'), path('best_beta_C_summary.json')
+    path training_config
+    path cv_config
 
     output:
-    tuple val(run_id), path('final_model'), path('run_config'), path('evaluation'), path('gradients'), path('q_tables'), emit: final_artifacts
+    tuple val(run_id), path('final_model'), path('run_config'), path('evaluation'), path('q_tables'), path('imputations'), emit: final_artifacts
 
     stub:
     """
-    mkdir -p final_model run_config evaluation gradients q_tables
+    mkdir -p final_model run_config evaluation q_tables imputations
     touch final_model/model.pt
     printf '{}\\n' > run_config/config.json
-    printf '{}\\n' > evaluation/evaluation_statistics.json
+    printf '{}\\n' > evaluation/q_learning_summary.json
+    touch q_tables/q_table.pt imputations/completed.npy
     """
 
     script:
-    if (!params.step3_command) {
-        throw new IllegalArgumentException(
-            'params.step3_command is required because the Step 3 DRL entry point is not present yet'
-        )
-    }
+    def torch_device = params.device == 'gpu' ? 'cuda' : 'cpu'
     """
     set -euo pipefail
-    test -f ${shell_quote(reference_pds)}
     test -s beta_analysis.csv
     test -s best_beta_C_summary.json
-    mkdir -p final_model run_config evaluation gradients q_tables
-
     ${params.step3_command} \
-        --reference-pds ${shell_quote(reference_pds)} \
-        --gradients-dir gradients \
-        --q-tables-dir q_tables \
+        --device ${shell_quote(torch_device)} \
+        --preprocessed-dir preprocessed_bundle \
         --beta-summary best_beta_C_summary.json \
+        --training-config ${training_config} \
+        --cv-config ${cv_config} \
         --output-dir .
 
     test -d final_model
     test -d run_config
-    test -s evaluation/evaluation_statistics.json
-    test -d gradients
-    test -d q_tables
+    test -s evaluation/q_learning_summary.json
+    test -s q_tables/q_table.pt
+    test -s imputations/completed.npy
     """
 }
 
 
 workflow {
-    if (!params.reference_pds_mount) {
-        error 'reference_pds_mount is required and must point to an AWS S3 Mountpoint file'
+    if (!(params.device?.toString() in ['cpu', 'gpu'])) {
+        error 'Select --device cpu or --device gpu to choose the workflow compute mode'
     }
-    if (!params.phase1_manifest_uri) {
-        error 'phase1_manifest_uri is required for the SSE-C-protected Step 0 manifest output'
+    def agenticMode = params.agentic_mode?.toString()
+    if (!(agenticMode in ['bedrock', 'codex', 'claude_code'])) {
+        error 'Set --agentic_mode to bedrock, codex, or claude_code'
     }
-    if (!params.step1_command) {
-        error 'step1_command is required for the preliminary Step 1 adapter'
+    def executionTarget = params.executor?.toString()
+    if (!(executionTarget in ['awsbatch', 'ucloud', 'other'])) {
+        error 'Set --executor to awsbatch, ucloud, or other'
     }
-    if (!params.step3_command) {
-        error 'step3_command is required for the preliminary Step 3 adapter'
+    def referencePds = params.reference_pds?.toString()
+    if (!referencePds) {
+        error 'reference_pds is required'
+    }
+    def runId = params.run_id.toString()
+
+    if (executionTarget in ['ucloud', 'other']) {
+        if (!new File(referencePds).isAbsolute() || !new File(referencePds).isFile()) {
+            error "The ${executionTarget} target requires reference_pds to be an absolute path to a mounted input file"
+        }
+    } else if (executionTarget == 'awsbatch') {
+        if (!referencePds.startsWith('s3://')) {
+            error 'The AWS Batch executor requires reference_pds to be an S3 URI'
+        }
     }
 
-    def metadata_uris = params.metadata_uris instanceof List
-        ? params.metadata_uris
-        : (params.metadata_uris ? params.metadata_uris.toString().split(',')*.trim() : [])
-
-    phase1_input = channel.value(tuple(
-        params.run_id.toString(),
-        params.reference_pds_mount.toString(),
-        metadata_uris,
-        params.phase1_manifest_uri.toString(),
-        params.model_name.toString(),
-    ))
-    phase1 = STEP0_SLM_METADATA_PROFILING(phase1_input)
+    def phase1
+    if (agenticMode == 'bedrock') {
+        if (executionTarget != 'awsbatch') {
+            error 'agentic_mode bedrock currently requires the awsbatch executor'
+        }
+        def manifestUri = params.phase1_manifest_uri?.toString()
+        if (!manifestUri?.startsWith('s3://')) {
+            error 'Set --phase1_manifest_uri to the S3 destination for the Bedrock profile'
+        }
+        def metadataUris = params.metadata_uris instanceof List
+            ? params.metadata_uris
+            : (params.metadata_uris ?: '').toString().split(',')*.trim()
+        if (!metadataUris || !metadataUris.every { it.toString().startsWith('s3://') }) {
+            error 'Set --metadata_uris to one or more comma-separated S3 URIs for PDS documentation'
+        }
+        def phase1Input = channel.value(tuple(
+            runId, referencePds, metadataUris, manifestUri, params.model_name.toString()
+        ))
+        phase1 = STEP0_BEDROCK_METADATA_PROFILING(phase1Input).phase1_artifacts
+    } else {
+        def metadataDir = params.step0_metadata_dir?.toString()
+        if (!metadataDir) {
+            error "--step0_metadata_dir is required when agentic_mode is ${agenticMode}"
+        }
+        def phase1Dir = file(metadataDir, checkIfExists: true)
+        if (!java.nio.file.Files.isDirectory(phase1Dir) ||
+            !java.nio.file.Files.isRegularFile(phase1Dir.resolve('manifest.json')) ||
+            !java.nio.file.Files.isRegularFile(phase1Dir.resolve('feature_types.json'))) {
+            error '--step0_metadata_dir must contain manifest.json and feature_types.json'
+        }
+        phase1 = channel.value(tuple(runId, referencePds, phase1Dir))
+    }
 
     preprocessed = STEP1_PREPROCESSING(phase1)
 
     cv_config = channel.value(file(params.cv_config, checkIfExists: true))
     tuning = STEP2_BETA_C_TUNING(preprocessed, cv_config)
 
-    STEP3_DRL_TRAINING(tuning)
+    training_config = channel.value(file(params.training_config, checkIfExists: true))
+    STEP3_DRL_TRAINING(tuning, training_config, cv_config)
 }

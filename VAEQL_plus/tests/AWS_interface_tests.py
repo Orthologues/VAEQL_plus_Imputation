@@ -106,10 +106,10 @@ def test_batch_request_contains_step_command_and_environment() -> None:
     ]
     assert request["retryStrategy"] == {"attempts": 2}
 
-    assert batch.build_step_command("VAEQL_plus.step0_SLM_metadata_profiling") == [
+    assert batch.build_step_command("VAEQL_plus.step0_agentic_metadata_profiling") == [
         "python",
         "-m",
-        "VAEQL_plus.step0_SLM_metadata_profiling",
+        "VAEQL_plus.step0_agentic_metadata_profiling",
     ]
 
 

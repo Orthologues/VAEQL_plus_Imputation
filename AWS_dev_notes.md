@@ -1,36 +1,35 @@
 # AWS Dev Notes for `VAEQL_plus`
 
-Use AWS Batch for `a.` private SLM-empowered PDS metadata preparation, `b.` $\beta$/C tuning prior to training, `c.` $\beta$-DVAE training, and `d.` reproducible evaluation jobs. Use private S3 for
+Use AWS Batch for `a.` PDS metadata profiling through Bedrock, `b.` $\beta$/C tuning prior to training, `c.` $\beta$-DVAE training, and `d.` reproducible evaluation jobs. Use private S3 for
 structured datasets and run storage. Keep the modeling code and research
 decisions in this repository.
 
 ## Preliminary Two-Phase Workflow
 
-The preliminary deployment workflow separates clinical-data annotation from
-DRL training. AWS Batch schedules both jobs onto approved GPU compute, while
-S3 is the versioned handoff between them:
+Step 0 runs in a CPU-only AWS Batch worker because the worker prepares the
+documentation and column summaries, then sends inference requests to Amazon
+Bedrock. Bedrock hosts the model inference, so the Batch worker does not need a
+GPU; it still needs CPU and memory for its local data preparation. Tuning and
+training jobs can use CPU or GPU resources. Step 0 passes the resulting feature
+schema through Nextflow:
 
 ```text
-[ Phase 1: Annotation Job ] --> GPU instance --> Ministral 8B
-                                  --> structured dataset --> encrypted S3
-                                                               |
-                                                               v
-[ Phase 2: DRL Training Job ] --> GPU instance --> pulls structured dataset
-                                  --> trains DRL model --> final model in S3
+[ Step 0: CPU-only AWS Batch worker ] --> Bedrock Converse --> manifest and feature schema
+[ Steps 1–3: AWS Batch jobs ] --> preprocessing, tuning, and training --> S3 outputs
 ```
 
-Phase 1 runs Ministral 8B as a bounded annotation and metadata-standardization
-job. It validates source-feature mappings, compiles the model-facing
-`FeatureTypeDict`, and writes a versioned structured dataset plus its metadata
-manifest to encrypted S3. The annotation job is not the DRL model and must not
-silently alter the source data.
+Step 0 uses an open-weight, token-efficient language model, such as Ministral
+3 8B, through Bedrock to interpret approved PDS documentation and bounded
+column summaries. It validates the feature profiles, compiles the
+`FeaturesTypeDict` schema, and writes the manifest to SSE-C S3. Nextflow passes
+the feature schema and manifest to Step 1.
 
-Phase 2 starts only from the versioned Phase 1 S3 output. It pulls the
-structured dataset, applies the documented preprocessing contract, conducts halving grid search to select the $\beta$ and $C$ hyperparameters and thus trains the DRL model (including its $\beta$-DVAE and Q-learning steps) on a GPU instance, and saves the final model, run configuration (including the applied hyperparameters), and evaluation statistics to S3.
+Step 1 downloads the raw CSV from the original SSE-C object and applies the
+schema. Steps 2 and 3 consume the preprocessed bundle, tune $\beta$ and $C$,
+and train the VAE and Q-learning model.
 
-The Phase 1 to Phase 2 contract must include the dataset metadata, compiled `FeatureTypeDict`, preprocessing parameters, random seeds,
-model configuration, and source-to-canonical feature mappings. A failed or
-uncertain annotation job must block Phase 2 until human review resolves it.
+An unresolved feature or invalid profile fails Step 0. Review the archived
+manifest before relying on any results from the preliminary workflow.
 
 ## Data Storage and Security
 
@@ -39,7 +38,7 @@ uncertain annotation job must block Phase 2 until human review resolves it.
 - PDS datasets stored in S3 shall not be public unless explicitly required by
   the reviewer.
 - Block public access by default.
-- Encrypt all S3 objects with server-side encryption using customer-provided
+- Encrypt the PDS input and Bedrock profile objects with customer-provided
   keys (`SSE-C`, `AES256`) and a base64-encoded 256-bit AES key. Require the
   same key for each S3 read/write request and never commit or log it.
 - Enable SSE-C for the bucket before uploading objects by setting
@@ -88,35 +87,26 @@ s3://<bucket>/<dataset_id>/
   runs/<run_id>/evaluation/    transformed-space metrics and small raw-scale tables
 ```
 
-## AWS Batch Runtime and SLM Metadata Tasks
+## AWS Batch Runtime and Bedrock Metadata Tasks
 
-Use AWS Batch as the mandatory runtime for metadata standardization,
-feature-type identification, cohort demographic summaries, $\beta$-DVAE training,
-$\beta$/C tuning, and evaluation. Each job runs an approved, versioned container.
-The SLM is a bounded metadata assistant, not a modeling component; it
-standardizes clinical metadata before preprocessing and reporting.
-
-Candidate SLMs for the Batch container are:
-
-- Llama 3.1 8B;
-- Ministral 8B; and
-- Ministral 14B.
-
-AWS Batch is the preferred runtime because it is a lower-cost, academically
-appropriate job-orchestration choice for this research prototype. Batch does
-not provide model weights itself: the selected SLM must be packaged in an
-approved container or accessed through an approved endpoint from the job.
+Each AWS job runs an approved, versioned container. Configure the Batch job
+role with `bedrock:InvokeModel` on the selected model and the required S3
+permissions. Use the job definition's secret injection to provide the SSE-C
+key. The example uses Ministral 3 8B, an open-weight, token-efficient language
+model, through Bedrock Runtime with model ID
+`mistral.ministral-3-8b-instruct` in the configured region. [Bedrock inference permissions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-prereq.html),
+[AWS Batch secret injection](https://docs.aws.amazon.com/batch/latest/userguide/specifying-sensitive-data.html)
 
 The boilerplate interfaces are [AWS_Batch_interface.py](VAEQL_plus/util/AWS_Batch_interface.py)
 and [AWS_S3_interface.py](VAEQL_plus/util/AWS_S3_interface.py). They provide
 the shared API boundary for `stepX_X` jobs and encrypted S3 run artifacts. The
 intended step modules are:
 
+- `step0_agentic_metadata_profiling`: Bedrock profiling and manifest generation;
 - `step1_preprocessing`: metadata adapter validation and type-aware
   preprocessing;
 - `step2_beta_C_tuning`: $\beta$/C cross-validation and model selection; and
-- `step3_drl_training`: DRL-agent, $\beta$-DVAE, and Q-learning training from the
-  versioned Phase 1 S3 dataset; and
+- `step3_training_and_imputation`: VAE and Q-learning training;
 - future `stepX_X` modules: evaluation and reporting stages using the same
   Batch and S3 interfaces.
 
@@ -127,9 +117,9 @@ command lines, logs, or public artifacts.
 Mandatory SLM-assisted tasks:
 
 1. Standardize source metadata into the adapter schema:
-   - source feature name;
-   - canonical feature name;
-   - raw-to-canonical coding;
+   - source feature name as it appears in the dataset;
+   - model type and documented category labels or ordinal ordering;
+   - a required `raw_to_canonical` field: a mapping for documented code labels, or JSON `null` when no mapping applies;
    - missing-value codes;
    - evidence and confidence.
 2. Identify feature types for `FeatureTypeDict`:
@@ -151,19 +141,25 @@ Example SLM metadata output:
 ```json
 {
   "source_feature": "ECOGPS",
-  "canonical_feature": "ecog",
   "suggested_model_type": "ordinal",
   "num_levels": 6,
+  "raw_to_canonical": null,
   "missing_values": ["", "NA", "9", "99"],
   "confidence": 0.99,
   "evidence": "Dataset dictionary says ECOG performance status ranges 0-5",
-  "needs_human_review": false
+  "confidence_review_required": false
 }
 ```
 
-Keep dataset-specific evidence in metadata containing the source feature,
-canonical feature, model type, coding rules, missing-value codes, evidence, and
-confidence. Human review remains required for uncertain mappings.
+Every feature's metadata must include `raw_to_canonical`. Use a non-empty
+mapping for documented code labels and JSON `null` when no mapping applies;
+do not omit the field or use an empty object. Keep the source
+feature, model type, coding rules, missing-value codes, evidence, and confidence
+with each record. Human review remains required for uncertain classifications.
+Step 0 uses a confidence threshold of `0.80`: records below it are marked with
+`confidence_review_required: true` in `manifest.json`; records at or above it
+are marked `false`. This flag identifies low-confidence records for focused
+review; it does not replace the required human review of the profile.
 
 Validate SLM output inside the Batch preprocessing job before compiling it into
 `FeatureTypeDict`. Use metadata and aggregate summaries by default; if raw
@@ -184,7 +180,7 @@ Each run should retain:
 - transformed-space evaluation metrics;
 - selected raw-scale metrics for clinically important features.
 
-## `Nextflow` Integration with AWS S3 Mount and AWS Batch
+## Nextflow Integration with S3 and AWS Batch
 
 Nextflow is the orchestration layer for the modular imputation workflow. It
 should connect independent `stepX_X` modules, submit each process to AWS Batch, and publish versioned outputs including evaluation logs and GPU computing time. The scientific
@@ -197,10 +193,9 @@ configuration URI pegged to a series of run IDs, run ID, and review status expli
 earlier process. A process should write its outputs to its isolated and idempotent work
 directory identifiable by a configuration URI, publish only idempotent and versioned artifacts to the configured S3 run path for each run ID.
 
-`VAEQL_plus/conf/nextflow_conf.nf` currently provides a preliminary beta/C
-tuning workflow wrapper. Future modular workflows should extend this pattern
-with separate processes for Step 0 metadata profiling, Step 1 preprocessing,
-Step 2 beta/C tuning, Step 3 DRL training, and evaluation. The AWS deployment
+`VAEQL_plus/conf/nextflow_conf.nf` connects AWS Steps 0–3. The UCloud
+configuration starts at Step 1 with the codex-generated metadata bundle.
+The AWS deployment
 configuration must select the AWS Batch executor, approved container images,
 job queues, CPU/GPU resources, memory, timeout, retry, and IAM settings without
 putting private data or encryption keys in the workflow file.
@@ -212,7 +207,9 @@ Mountpoint path is used as a static reference, pass that path as a Nextflow
 `val` input; use ordinary `path` inputs for files that Nextflow must stage and
 track as process artifacts.
 
-The PDS and run objects in this project use SSE-C. Mountpoint access must not be
+The raw PDS inputs and the Bedrock profile destination use SSE-C. The private
+Nextflow work and publish buckets require default encryption compatible with
+Nextflow staging. Mountpoint access must not be
 assumed to support the project's Base64-encoded SSE-C customer key, because its
 documented authentication path is IAM-based and the key-injection contract has
 not been validated here. Until a dedicated AWS integration test proves
@@ -230,8 +227,7 @@ and [S3 SSE-C](https://docs.aws.amazon.com/AmazonS3/latest/userguide/specifying-
 
 1. Define the Phase 1 and Phase 2 S3 paths, Batch job queue, GPU compute
    environment, and job definitions in project configuration.
-2. Package and version the Ministral 8B annotation container; validate its
-   structured output before compiling `FeatureTypeDict`.
-3. Implement the Phase 1-to-Phase 2 dataset manifest and review gate.
-4. Save each run's configuration, feature dictionary, tuning output, DRL model,
+2. Verify the AWS Batch job role, Bedrock invocation, and S3 handoff in the
+   deployment account.
+3. Save each run's configuration, feature dictionary, tuning output, DRL model,
    and evaluation results together.

@@ -79,8 +79,9 @@ class BetaGausMixedDVAE(nn.Module):
         # https://www.sciencedirect.com/science/article/abs/pii/S0031320320303046
         n_gmm_components: int = 10, # number of discrete GMM prior components, referred as K
         batch_size: int = 64,
-        tau_start: float = 0.5, # inferred from the preliminary SMOKE test
-        tau_end: float = 0.25,
+        # Temperature endpoints follow Jang et al.'s original Gumbel-Softmax VAE experiments.
+        tau_start: float = 1.0,
+        tau_end: float = 0.5,
         anneal_rate: float = 0.01,
         num_feat_loss_metric: str = "MAE",
         device: str | torch.device | None = None,
@@ -268,6 +269,7 @@ class BetaGausMixedDVAE(nn.Module):
         posterior_z_component_mean: torch.Tensor,
         posterior_z_component_logvar: torch.Tensor,
         posterior_k_logits: torch.Tensor,
+        sampling_noise: Tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Sample component Gaussians and combine them with a differentiable Gumbel-Softmax gate."""
         if posterior_z_component_mean.ndim != 3:
@@ -292,17 +294,25 @@ class BetaGausMixedDVAE(nn.Module):
                 f"got {tuple(posterior_k_logits.shape)}"
             )
 
-        relaxed_k = F.gumbel_softmax(
-            posterior_k_logits,
-            tau=self.gumbel_softmax_tau,
-            # `hard=False` means the sampled Gumbel-Softmax vector is continuous/relaxed, not one-hot
-            hard=False,
-            dim=1,
-        ).unsqueeze(-1)  # (B, K, 1)
-        component_z = self.reparameterize_gaussian(
-            posterior_z_component_mean,
-            posterior_z_component_logvar,
-        )  # (B, K, Z)
+        if sampling_noise is None:
+            relaxed_k = F.gumbel_softmax(
+                posterior_k_logits, tau=self.gumbel_softmax_tau, hard=False, dim=1,
+            ).unsqueeze(-1)  # (B, K, 1)
+            component_z = self.reparameterize_gaussian(
+                posterior_z_component_mean, posterior_z_component_logvar,
+            )  # (B, K, Z)
+        else:
+            # Step 3 reuses standard-normal and Gumbel noise when comparing Q states.
+            # Training and Step 2 continue to draw fresh noise when this is omitted.
+            gaussian_noise, gumbel_noise = sampling_noise
+            if gaussian_noise.shape != posterior_z_component_mean.shape or gumbel_noise.shape != posterior_k_logits.shape:
+                raise ValueError("Fixed sampling noise must match the Gaussian and component-logit shapes.")
+            relaxed_k = torch.softmax(
+                (posterior_k_logits + gumbel_noise) / self.gumbel_softmax_tau, dim=1,
+            ).unsqueeze(-1)
+            component_z = posterior_z_component_mean + gaussian_noise * torch.exp(
+                0.5 * posterior_z_component_logvar
+            )
         # Weighted component sum removes the K axis and returns one latent sample per row: (B, Z).
         return torch.sum(relaxed_k * component_z, dim=1)
 
@@ -358,6 +368,7 @@ class BetaGausMixedDVAE(nn.Module):
         self,
         recon_logits: torch.Tensor,
         feat_type_dict: FeaturesTypeDict | None,
+        gumbel_noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Map decoder logits to the valid preprocessed reconstruction space.
@@ -409,12 +420,17 @@ class BetaGausMixedDVAE(nn.Module):
                 if col_name in name_to_index
             ]
             if grp_idx:
-                recon[:, grp_idx] = F.gumbel_softmax(
-                    recon_logits[:, grp_idx],
-                    tau=self.gumbel_softmax_tau,
-                    hard=False,
-                    dim=1,
-                )
+                if gumbel_noise is None:
+                    recon[:, grp_idx] = F.gumbel_softmax(
+                        recon_logits[:, grp_idx], tau=self.gumbel_softmax_tau,
+                        hard=False,  # Return soft category probabilities, not a one-hot sample.
+                        dim=1,
+                    )
+                else:
+                    recon[:, grp_idx] = torch.softmax(
+                        (recon_logits[:, grp_idx] + gumbel_noise[:, grp_idx])
+                        / self.gumbel_softmax_tau, dim=1,
+                    )
         return recon
 
     # Implementation of the mandatory `forward` method in a `torch.nn` module
@@ -433,20 +449,23 @@ class BetaGausMixedDVAE(nn.Module):
         return self._forward_with_indicator(x, observed)
 
     def forward_with_observation_mask(
-        self, x: torch.Tensor, obs_mask: ArrayLike
+        self, x: torch.Tensor, obs_mask: ArrayLike,
+        *, sampling_noise: Tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> Dict[str, torch.Tensor]:
         """Step 3 forward pass taking a binary mask (1=observed, 0=missing)."""
         observed = self._binary_observation_indicator(obs_mask, x)
-        return self._forward_with_indicator(x, observed)
+        return self._forward_with_indicator(x, observed, sampling_noise)
 
     def _forward_with_indicator(
-        self, x: torch.Tensor, observed: torch.Tensor
+        self, x: torch.Tensor, observed: torch.Tensor,
+        sampling_noise: Tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> Dict[str, torch.Tensor]:
         encoded = self._encode_with_indicator(x, observed)
         z = self.reparameterize_mixture(
             encoded.posterior_z_component_mean,
             encoded.posterior_z_component_logvar,
             encoded.posterior_k_logits,
+            sampling_noise=sampling_noise,
         )
         recon_logits = self._decode_with_indicator(z, observed)
         return {

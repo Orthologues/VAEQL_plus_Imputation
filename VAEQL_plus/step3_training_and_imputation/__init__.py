@@ -1,4 +1,4 @@
-"""Full-data beta-DVAE training and initial imputation prototype for Step 3."""
+"""Full-data beta-DVAE training, fixed-mask Q-learning and VAE snapshot replay."""
 
 from __future__ import annotations
 

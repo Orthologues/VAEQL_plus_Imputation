@@ -22,7 +22,7 @@
     \State $X_{\text{pos}} \gets$ \textsc{TransformPositiveRealFeatures}$(\mathcal D, \mathcal F.\texttt{pos\_real\_val\_feats})$ \Comment{apply Yeo--Johnson and standardize observed values; clip to $[-5,5]$}
     \State $X_{\text{count}} \gets \operatorname{clip}_{[-5,5]}\!\left(\log\!\left(1+\max(\mathcal D_{\text{count}},0)\right)\right)$
     \State $(X_{\text{ord}}, G_{\text{ord}}) \gets$ \textsc{TransformOrdinalFeatures}$(\mathcal D, \mathcal F.\texttt{ord\_feats})$ \Comment{unary encoding; one column per ordinal threshold}
-    \State $(X_{\text{bin}}, G_{\text{bin}}) \gets$ \textsc{TransformBinaryFeatures}$(\mathcal D, \mathcal F.\texttt{bi\_feats})$ \Comment{map numeric or canonical labels to $\{0,1\}$}
+    \State $(X_{\text{bin}}, G_{\text{bin}}) \gets$ \textsc{TransformBinaryFeatures}$(\mathcal D, \mathcal F.\texttt{bi\_feats})$ \Comment{map numeric values or declared string labels to $\{0,1\}$}
     \State $(X_{\text{cat}}, G_{\text{cat}}) \gets$ \textsc{TransformCategoricalFeatures}$(\mathcal D, \mathcal F.\texttt{cat\_feats})$ \Comment{one-hot encode; preserve source missingness}
     \State $X_{\text{pre}} \gets \textsc{ConcatenateInFamilyOrder}(X_{\text{real}}, X_{\text{pos}}, X_{\text{count}}, X_{\text{ord}}, X_{\text{bin}}, X_{\text{cat}})$
     \State $\mathcal J_{\text{num}} \gets \operatorname{columns}(X_{\text{real}}) \cup \operatorname{columns}(X_{\text{pos}}) \cup \operatorname{columns}(X_{\text{count}})$

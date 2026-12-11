@@ -46,9 +46,6 @@ dependencies:
       - pyreadstat
       - lightning
       - boto3
-      - transformers
-      - accelerate
-      - mistral-common
       - pymupdf
       - python-docx
       - textract
