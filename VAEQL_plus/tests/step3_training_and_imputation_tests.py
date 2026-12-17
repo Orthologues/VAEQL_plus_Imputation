@@ -3,7 +3,7 @@ import torch
 
 from VAEQL_plus.step1_preprocessing.feat_preprocessor import OrderedFeature
 from VAEQL_plus.beta_DVAE.torch_nn import BetaGausMixedDVAE
-from VAEQL_plus.step3_training_and_imputation.prototype import (
+from VAEQL_plus.step3_training_and_imputation.vae_training import (
     Step3Handoff,
     _feature_aware_MI_aggregate,
     generate_feature_aware_MI_aggregate,

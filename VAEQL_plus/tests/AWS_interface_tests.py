@@ -106,10 +106,10 @@ def test_batch_request_contains_step_command_and_environment() -> None:
     ]
     assert request["retryStrategy"] == {"attempts": 2}
 
-    assert batch.build_step_command("VAEQL_plus.step0_SLM_metadata_profiling") == [
+    assert batch.build_step_command("VAEQL_plus.step0_agentic_metadata_profiling") == [
         "python",
         "-m",
-        "VAEQL_plus.step0_SLM_metadata_profiling",
+        "VAEQL_plus.step0_agentic_metadata_profiling",
     ]
 
 
@@ -168,9 +168,9 @@ def test_s3_writes_use_injected_client_and_sse_c(tmp_path) -> None:
     s3 = AWS_S3_Interface(sse_customer_key_b64=SSE_C_KEY_B64, client=client)
 
     uri = s3.upload_file(
-        source,
-        bucket="bucket",
-        key="runs/run-1/artifact.bin",
+        source_file_path=source,
+        output_bucket="bucket",
+        output_object_path="runs/run-1/artifact.bin",
         extra_args={"SSECustomerAlgorithm": "invalid"},
     )
 

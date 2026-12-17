@@ -1,4 +1,5 @@
 {
+  "search_mode": "beta_c_halving",
   "beta_range": [0.1, 2.5],
   "C_range": [0, 30],
   "granularity": 0.01,

@@ -119,16 +119,16 @@ class AWS_S3_Interface:
     # Main operational methods
     def upload_file(
         self,
-        file_path: str | Path,
+        source_file_path: str | Path,
         *,
-        bucket: str,
-        key: str,
+        output_bucket: str,
+        output_object_path: str,
         extra_args: Mapping[str, Any] | None = None,
     ) -> str:
-        """Upload a file with mandatory SSE-C protection and return its S3 URI."""
-        path = Path(file_path)
-        if not path.is_file():
-            raise FileNotFoundError(path)
+        """Upload a local file to an S3 bucket/object key using SSE-C."""
+        source_path = Path(source_file_path)
+        if not source_path.is_file():
+            raise FileNotFoundError(source_path)
         upload_args: dict[str, Any] = {}
         if extra_args:
             upload_args.update(dict(extra_args))
@@ -136,12 +136,12 @@ class AWS_S3_Interface:
         upload_args.update(self._sse_c_args())
         upload_args["ChecksumAlgorithm"] = _CHECKSUM_ALGORITHM
         self._s3_client().upload_file(
-            str(path),
-            bucket,
-            key.lstrip("/"),
+            str(source_path),
+            output_bucket,
+            output_object_path.lstrip("/"),
             ExtraArgs=upload_args,
         )
-        return self.build_s3_uri(bucket, key)
+        return self.build_s3_uri(output_bucket, output_object_path)
 
     def download_file(self, uri: str, destination: str | Path) -> Path:
         """Download an SSE-C object to a local path and return the resulting path."""

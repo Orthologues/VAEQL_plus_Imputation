@@ -1,17 +1,8 @@
-"""Train the selected GMM beta-VAE and prepare a Q-learning handoff.
-
-This prototype consumes the Step 1 preprocessing bundle and the selected
-beta/C pair from Step 2. The returned handoff creates detached, feature-aware
-multiple-imputation aggregates per Q-learning batch; the Q-learning algorithm
-is implemented later.
-"""
+"""Train the selected GMM beta-VAE and prepare the imputation handoff."""
 
 from __future__ import annotations
 
-import argparse
-import json
 import math
-from pathlib import Path
 from typing import Any, Dict, Iterable, NamedTuple, Tuple
 
 import numpy as np
@@ -19,22 +10,11 @@ import torch
 
 from VAEQL_plus.beta_DVAE.torch_nn import BetaGausMixedDVAE
 from VAEQL_plus.conf.config import (
-    CV_BETA_C_TUNING_PARAMS_PATH,
     DEFAULT_NUMERIC_DISCOUNT_LAMBDA,
-    DIS_BETAVAE_TRAIN_VAL_PARAMS_PATH,
     validate_numeric_discount_lambda,
 )
 from VAEQL_plus.conf.feat_types import FeaturesTypeDict
 from VAEQL_plus.step1_preprocessing.feat_preprocessor import OrderedFeature
-
-
-class Step3Inputs(NamedTuple):
-    """Step 1 matrices and metadata in the feature order expected by the model."""
-
-    X0: np.ndarray
-    source_mask: np.ndarray
-    feature_specs: Tuple[OrderedFeature, ...]
-    feature_dict: FeaturesTypeDict
 
 
 def weakly_discounted_numeric_loss(
@@ -65,50 +45,6 @@ def weakly_discounted_numeric_loss(
     return torch.exp(-lambda_num * target.abs()) * (prediction - target).abs() / 10.0
 
 
-def _read_json(path: Path) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as file:
-        value = json.load(file)
-    if not isinstance(value, dict):
-        raise TypeError(f"Expected a JSON object at {path}.")
-    return value
-
-
-def load_step3_inputs(preprocessed_dir: Path) -> Step3Inputs:
-    """Reuse Step 2's validated Step 1-bundle loader to preserve column alignment."""
-    from VAEQL_plus.step2_beta_C_tuning.fine_tuner import build_cv_matrices
-
-    _, X0, source_mask, feature_specs, feature_dict = build_cv_matrices(
-        preprocessed_dir=preprocessed_dir,
-    )
-    return Step3Inputs(X0, source_mask, feature_specs, feature_dict)
-
-
-def load_selected_beta_C(beta_summary_path: Path) -> tuple[float, float, Dict[str, Any]]:
-    """Read the selected beta/C pair from Step 2's summary file."""
-    summary = _read_json(beta_summary_path)
-    try:
-        beta = float(summary["best_beta"])
-        capacity_C = float(summary["best_C"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(
-            "Step 2 summary must contain numeric `best_beta` and `best_C` values."
-        ) from exc
-    if not math.isfinite(beta) or beta <= 0:
-        raise ValueError(f"Selected beta must be finite and > 0, got {beta!r}.")
-    if not math.isfinite(capacity_C) or capacity_C < 0:
-        raise ValueError(f"Selected C must be finite and >= 0, got {capacity_C!r}.")
-    return beta, capacity_C, summary
-
-
-def _resolve_device(device_name: str) -> torch.device:
-    if device_name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device(device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested, but it is unavailable in this runtime.")
-    return device
-
-
 def train_vae_and_prepare_q_handoff(
     X0: np.ndarray,
     source_mask: np.ndarray,
@@ -121,11 +57,11 @@ def train_vae_and_prepare_q_handoff(
     num_imputations: int,
     imputation_cycles: int,
 ) -> Step3Handoff:
-    """Train the VAE and return a batch-lazy Q-learning handoff.
+    """Train the VAE and return its aligned inputs for ``Step3QLearner``.
 
-    Call ``handoff.impute_batch(row_indices)`` inside each Q-learning update.
-    Each call returns a detached aggregate of fresh stochastic imputations; the
-    Q-learning update consumes its values without backpropagating through the VAE.
+    The Q learner retains joint draws and their references between replay
+    updates. ``handoff.impute_batch`` remains available for separate detached
+    imputation calls; Q transitions use the learner's fixed draw bank.
     """
     model, training_metrics = train_vae_on_full_dataset(
         X0=X0,
@@ -239,7 +175,7 @@ def train_vae_on_full_dataset(
 
 
 class Step3Handoff(NamedTuple):
-    """Trained VAE and inputs for batch-wise Q-learning imputation."""
+    """Trained VAE and aligned inputs for Q-learning or detached batch imputation."""
 
     model: BetaGausMixedDVAE
     X0: torch.Tensor
@@ -351,131 +287,3 @@ def generate_feature_aware_MI_aggregate(
         return _feature_aware_MI_aggregate(
             generate_draws(), model_input, source_mask, feature_specs
         )
-
-
-def _json_feature_dict(feature_dict: FeaturesTypeDict) -> Dict[str, Any]:
-    """Convert set-valued feature metadata to JSON-safe lists."""
-    result: Dict[str, Any] = {}
-    for key, value in feature_dict.items():
-        if isinstance(value, set):
-            result[key] = sorted(value)
-        elif isinstance(value, dict):
-            result[key] = {
-                name: sorted(items) if isinstance(items, set) else items
-                for name, items in value.items()
-            }
-        else:
-            result[key] = value
-    return result
-
-
-#CHECKPOINT
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Train the selected GMM beta-VAE and prepare a Q-learning handoff."
-    )
-    parser.add_argument("--preprocessed-dir", type=Path, required=True)
-    parser.add_argument("--beta-summary", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--training-config", type=Path, default=DIS_BETAVAE_TRAIN_VAL_PARAMS_PATH)
-    parser.add_argument("--cv-config", type=Path, default=CV_BETA_C_TUNING_PARAMS_PATH)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = _parse_args()
-    output_dir = args.output_dir
-    model_path = output_dir / "final_model" / "model.pt"
-    config_path = output_dir / "run_config" / "config.json"
-    imputations_dir = output_dir / "imputations"
-    source_mask_path = imputations_dir / "source_missingness_mask.npy"
-    outputs = (model_path, config_path, source_mask_path)
-    existing = [path for path in outputs if path.exists()]
-    if existing:
-        raise FileExistsError("Refusing to overwrite Step 3 artifacts: " + ", ".join(map(str, existing)))
-
-    inputs = load_step3_inputs(args.preprocessed_dir)
-    beta, capacity_C, beta_summary = load_selected_beta_C(args.beta_summary)
-    train_config = _read_json(args.training_config)
-    cv_config = _read_json(args.cv_config)
-    device = _resolve_device(args.device)
-    handoff = train_vae_and_prepare_q_handoff(
-        X0=inputs.X0,
-        source_mask=inputs.source_mask,
-        feature_dict=inputs.feature_dict,
-        feature_specs=inputs.feature_specs,
-        beta=beta,
-        capacity_C=capacity_C,
-        train_config=train_config,
-        device=device,
-        num_imputations=int(cv_config["num_imputations"]),
-        imputation_cycles=int(cv_config["recycles"]),
-    )
-    model = handoff.model
-    training_metrics = handoff.training_metrics
-
-    for directory in (model_path.parent, config_path.parent, imputations_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-    checkpoint = {
-        "state_dict": {name: value.detach().cpu() for name, value in model.state_dict().items()},
-        "selected_beta": beta,
-        "selected_C": capacity_C,
-        "model_config": {key: training_metrics[key] for key in (
-            "input_dim", "latent_dim", "hidden_dim1", "hidden_dim2",
-            "n_gmm_components", "num_feat_loss_metric",
-        )},
-    }
-    torch.save(checkpoint, model_path)
-
-    np.save(source_mask_path, handoff.source_mask.detach().cpu().numpy(), allow_pickle=False)
-
-    run_config = {
-        "selected_beta": beta,
-        "selected_C": capacity_C,
-        "selected_cv_score": beta_summary.get("best_score"),
-        "training": train_config,
-        "training_metrics_last_batch": training_metrics,
-        "imputation": {
-            "num_imputations": int(cv_config["num_imputations"]),
-            "cycles_per_draw": int(cv_config["recycles"]),
-            "source_mask_semantics": "0 observed, 1 source-missing, 2 previously amputed",
-            "aggregation": {
-                "real_val": "mean across draws, clipped to [-5, 5]",
-                "pos_real_val": "mean across draws, clipped to [-5, 5]",
-                "count": "mean across draws in log1p-z-score space, clipped to [-5, 5]",
-                "binary": "mean sigmoid probability across draws; kept soft",
-                "ordinal": "mean monotone cumulative probabilities across draws; kept soft",
-                "categorical": "mean Gumbel-Softmax probability vector across draws; kept soft",
-                "observed_cells": "preserved from the Step 1 input matrix",
-            },
-        },
-        "q_learning": {
-            "numeric_discount_lambda": handoff.numeric_discount_lambda,
-        },
-        "feature_columns": [spec.name for spec in inputs.feature_specs],
-        "ordered_feature_specs": [spec._asdict() for spec in inputs.feature_specs],
-        "feature_dict": _json_feature_dict(inputs.feature_dict),
-        "source_mask_counts": {
-            str(mask_type): int(np.count_nonzero(inputs.source_mask == mask_type))
-            for mask_type in (0, 1, 2)
-        },
-        "device": str(device),
-    }
-    with open(config_path, "w", encoding="utf-8") as file:
-        json.dump(run_config, file, indent=2, allow_nan=False)
-
-    # The standalone CLI writes model and metadata snapshots. For Q-learning,
-    # call `train_vae_and_prepare_q_handoff` and impute each batch in-process.
-    print(json.dumps({
-        "model_checkpoint": str(model_path),
-        "source_missingness_mask": str(source_mask_path),
-        "q_learning_handoff": "Step3Handoff.impute_batch(row_indices)",
-        "mean_target_cells_per_row": float(
-            np.mean(np.count_nonzero(inputs.source_mask != 0, axis=1))
-        ),
-    }, indent=2))
-
-
-if __name__ == "__main__":
-    main()

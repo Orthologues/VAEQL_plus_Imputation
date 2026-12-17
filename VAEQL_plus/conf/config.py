@@ -54,6 +54,55 @@ def validate_numeric_discount_lambda(value: Any) -> float:
     return discount_lambda
 
 
+def validate_step3_q_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Resolve Step 3 Q settings once, using the shared JSON defaults."""
+    settings = {
+        key: config.get(key, value)
+        for key, value in DIS_BETAVAE_TRAIN_VAL_PARAMS.items()
+        if key.startswith("ql_")
+    }
+    settings["replay_buffer_size"] = config.get(
+        "replay_buffer_size", DIS_BETAVAE_TRAIN_VAL_PARAMS["replay_buffer_size"]
+    )
+    positive_counts = (
+        "ql_max_episodes", "ql_max_time_steps", "ql_vae_replay_interval",
+        "ql_vae_snapshot_interval", "ql_vae_replay_epochs",
+        "ql_forward_batch_size", "replay_buffer_size",
+    )
+    for key in (*positive_counts, "ql_random_seed"):
+        value = settings[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < (0 if key == "ql_random_seed" else 1):
+            raise ValueError(f"{key} must be an integer {'>= 0' if key == 'ql_random_seed' else '> 0'}.")
+    if settings["ql_vae_snapshot_interval"] > settings["ql_max_time_steps"]:
+        raise ValueError("ql_vae_snapshot_interval must be <= ql_max_time_steps.")
+    for key in ("ql_alpha", "ql_gamma", "ql_epsilon_start", "ql_epsilon_end", "ql_epsilon_decay"):
+        value = float(settings[key])
+        if not math.isfinite(value) or not (0 <= value <= 1) or (key != "ql_epsilon_end" and value == 0):
+            raise ValueError(f"{key} must be in {'[0, 1]' if key == 'ql_epsilon_end' else '(0, 1]' }.")
+        settings[key] = value
+    if settings["ql_epsilon_end"] > settings["ql_epsilon_start"]:
+        raise ValueError("ql_epsilon_start must be >= ql_epsilon_end.")
+    for key in (
+        "ql_q_convergence_tolerance",
+        "ql_observed_reward_weight", "ql_support_reward_weight", "ql_clinical_reward_weight",
+    ):
+        value = float(settings[key])
+        if not math.isfinite(value) or value < 0 or (key == "ql_q_convergence_tolerance" and value == 0):
+            raise ValueError(f"{key} must be finite and {'> 0' if key == 'ql_q_convergence_tolerance' else '>= 0'}.")
+        settings[key] = value
+    global_reward_weight = float(settings["ql_global_reward_weight"])
+    if not math.isfinite(global_reward_weight) or not 0 <= global_reward_weight <= 1:
+        raise ValueError("ql_global_reward_weight must be finite and in [0, 1].")
+    settings["ql_global_reward_weight"] = global_reward_weight
+    if settings["ql_mode"] not in {"batch", "cellwise"}:
+        raise ValueError("ql_mode must be 'batch' or 'cellwise'.")
+    if settings["ql_clinical_rules"] is not None and not isinstance(settings["ql_clinical_rules"], list):
+        raise ValueError("ql_clinical_rules must be a list or None.")
+    if settings["ql_clinical_reward_weight"] > 0 and not settings["ql_clinical_rules"]:
+        raise ValueError("A positive clinical reward weight requires ql_clinical_rules.")
+    return settings
+
+
 def _validate_convergence_tolerance(value: Any) -> float:
     """Return a finite score-improvement tolerance no smaller than 1e-4."""
     try:
@@ -95,32 +144,39 @@ def _validate_k_folds(value: Any) -> int:
     return k_folds
 
 
-def _validate_search_ranges(
-    beta_range: Any, C_range: Any
-) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-    """Normalize and validate the beta and capacity search bounds."""
+def _validate_beta_range(beta_range: Any) -> Tuple[float, float]:
+    """Normalize and validate beta bounds shared by both Step 2 search modes."""
     try:
         beta_bounds = tuple(float(value) for value in beta_range)
     except (TypeError, ValueError) as exc:
         raise ValueError("beta_range must contain exactly two numeric bounds.") from exc
-    try:
-        capacity_bounds = tuple(float(value) for value in C_range)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("C_range must contain exactly two numeric bounds.") from exc
-
     if len(beta_bounds) != 2:
         raise ValueError("beta_range must contain exactly two numeric bounds.")
-    if len(capacity_bounds) != 2:
-        raise ValueError("C_range must contain exactly two numeric bounds.")
-
+    if not all(math.isfinite(value) for value in beta_bounds):
+        raise ValueError("beta_range bounds must be finite.")
     beta_min, beta_max = beta_bounds
-    C_min, C_max = capacity_bounds
-    if not all(math.isfinite(value) for value in (*beta_bounds, *capacity_bounds)):
-        raise ValueError("beta_range and C_range bounds must be finite.")
     if beta_min <= 0 or beta_max <= 0:
         raise ValueError("beta_range entries must be > 0.")
     if beta_min >= beta_max:
         raise ValueError("Require beta_range[0] < beta_range[1].")
+    return beta_bounds
+
+
+def _validate_search_ranges(
+    beta_range: Any, C_range: Any
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Normalize and validate the beta and capacity search bounds."""
+    beta_bounds = _validate_beta_range(beta_range)
+    try:
+        capacity_bounds = tuple(float(value) for value in C_range)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("C_range must contain exactly two numeric bounds.") from exc
+    if len(capacity_bounds) != 2:
+        raise ValueError("C_range must contain exactly two numeric bounds.")
+
+    C_min, C_max = capacity_bounds
+    if not all(math.isfinite(value) for value in capacity_bounds):
+        raise ValueError("C_range bounds must be finite.")
     if C_min < 0 or C_max < 0:
         raise ValueError("C_range entries must be >= 0.")
     if C_min >= C_max:
@@ -307,19 +363,23 @@ class VaeQlConfig(TypedDict):
     ql_gamma: float # discount factor for the max Q-value of the transition's destination state
     ql_epsilon_start: float # starting epsilon for the epsilon-greedy policy (off-policy exploration)
     ql_epsilon_end: float   # final epsilon value after decay
-    ql_epsilon_decay: float # multiplicative decay factor applied each step/episode
+    ql_epsilon_decay: float # multiplicative decay factor applied after each complete sweep
+    ql_max_episodes: int
     ql_max_time_steps: int # maximum number of time steps per episode for the Q-learning training
     ql_vae_replay_interval: int # completed Q episodes between VAE replay updates
-    ql_vae_snapshot_interval: int # time steps between full-matrix snapshots
-    ql_vae_snapshot_buffer_size: int # maximum number of full-matrix snapshots retained for VAE replay
+    ql_vae_snapshot_interval: int # time steps between captures added as patient-row snapshots
     ql_vae_replay_epochs: int # VAE training epochs per scheduled replay update
     ql_q_convergence_tolerance: float # maximum absolute per-episode Q-table change for early stopping
     ql_global_reward_weight: float # weight of the reward aggregated from other patient rows; 0 disables it
     ## reward calculation
-    ql_local_reward_eta: float # reward coefficient for the local imputation quality (e.g., negative delta of MAE of the same patient compared to the initial imputation for the current state)
-    # Shared configs
-    num_of_q_agents: int # number of Q-learning agents to train in parallel (with shared experience replay buffer)
-    replay_buffer_size: int # maximum size of the experience replay buffer (must be >= ql_max_time_steps * num_of_q_agents to allow for at least one full episode per agent in the buffer)
+    ql_observed_reward_weight: float # lambda_O; defaults to 1
+    ql_support_reward_weight: float # lambda_P; default 0.5; 0 disables the penalty
+    ql_clinical_reward_weight: float # lambda_C; 0 disables clinical relations
+    ql_clinical_rules: list[dict[str, Any]] | None # prespecified inequalities in processed feature units, or None
+    ql_mode: str # batch or cellwise; train a separate Q-table for each mode
+    ql_forward_batch_size: int
+    ql_random_seed: int
+    replay_buffer_size: int # maximum number of patient-row snapshots retained for random VAE replay
     numeric_discount_lambda: float  # shared absolute-exponential numeric discount; default 0.5
     device: Any = _resolve_device()
 
@@ -377,11 +437,13 @@ class VaeQlConfig(TypedDict):
         - Discount factor: 0 < ql_gamma <= 1
         - Epsilon schedule: 0 < ql_epsilon_start <= 1; 0 <= ql_epsilon_end <= 1; 0 < ql_epsilon_decay <= 1; ql_epsilon_start >= ql_epsilon_end
         - VAE snapshot interval: ql_vae_snapshot_interval <= ql_max_time_steps
-        - Q convergence tolerance: ql_q_convergence_tolerance > 0; ql_global_reward_weight >= 0
-        - Replay Buffer Size: replay_buffer_size >= ql_max_time_steps * num_of_q_agents
+        - Q convergence tolerance: ql_q_convergence_tolerance > 0; 0 <= ql_global_reward_weight <= 1
+        - Replay buffer: replay_buffer_size > 0
         """
         
         union_dict = {**DIS_BETAVAE_TRAIN_VAL_PARAMS, **config}
+        q_settings = validate_step3_q_config(union_dict)
+        union_dict.update(q_settings)
 
         dataset_name = union_dict.get("dataset_name")
         dataset_features = union_dict.get("dataset_features")
@@ -405,11 +467,9 @@ class VaeQlConfig(TypedDict):
         ql_max_time_steps = union_dict.get("ql_max_time_steps")
         ql_vae_replay_interval = union_dict.get("ql_vae_replay_interval")
         ql_vae_snapshot_interval = union_dict.get("ql_vae_snapshot_interval")
-        ql_vae_snapshot_buffer_size = union_dict.get("ql_vae_snapshot_buffer_size")
         ql_vae_replay_epochs = union_dict.get("ql_vae_replay_epochs")
         ql_q_convergence_tolerance = union_dict.get("ql_q_convergence_tolerance")
         ql_global_reward_weight = union_dict.get("ql_global_reward_weight")
-        num_of_q_agents = union_dict.get("num_of_q_agents")
         replay_buffer_size = union_dict.get("replay_buffer_size")
         numeric_discount_lambda = validate_numeric_discount_lambda(
             union_dict.get(
@@ -447,9 +507,8 @@ class VaeQlConfig(TypedDict):
             ("ql_max_time_steps", ql_max_time_steps),
             ("ql_vae_replay_interval", ql_vae_replay_interval),
             ("ql_vae_snapshot_interval", ql_vae_snapshot_interval),
-            ("ql_vae_snapshot_buffer_size", ql_vae_snapshot_buffer_size),
             ("ql_vae_replay_epochs", ql_vae_replay_epochs),
-            ("num_of_q_agents", num_of_q_agents),
+            ("replay_buffer_size", replay_buffer_size),
         ]:
             cls._gt_zero(n, v)
 
@@ -476,15 +535,12 @@ class VaeQlConfig(TypedDict):
                 "ql_q_convergence_tolerance must be finite and > 0; "
                 f"got {ql_q_convergence_tolerance!r}."
             )
-        if not math.isfinite(ql_global_reward_weight) or ql_global_reward_weight < 0:
+        if not math.isfinite(ql_global_reward_weight) or not 0 <= ql_global_reward_weight <= 1:
             raise ValueError(
-                "ql_global_reward_weight must be finite and >= 0; "
+                "ql_global_reward_weight must be finite and in [0, 1]; "
                 f"got {ql_global_reward_weight!r}."
             )
             
-        if replay_buffer_size < ql_max_time_steps * num_of_q_agents:
-            raise ValueError(f"replay_buffer_size must be >= ql_max_time_steps X num_of_q_agents: {ql_max_time_steps * num_of_q_agents}.")
-
         # Learning rates / coefficients
         cls._in_unit_interval("vae_alpha", vae_alpha)
         cls._in_unit_interval("ql_alpha", ql_alpha)
@@ -520,15 +576,14 @@ class VaeQlConfig(TypedDict):
             ql_max_time_steps=ql_max_time_steps,
             ql_vae_replay_interval=ql_vae_replay_interval,
             ql_vae_snapshot_interval=ql_vae_snapshot_interval,
-            ql_vae_snapshot_buffer_size=ql_vae_snapshot_buffer_size,
             ql_vae_replay_epochs=ql_vae_replay_epochs,
             ql_q_convergence_tolerance=ql_q_convergence_tolerance,
             ql_global_reward_weight=ql_global_reward_weight,
-            num_of_q_agents=num_of_q_agents,
             replay_buffer_size=replay_buffer_size,
             numeric_discount_lambda=numeric_discount_lambda,
             input_dim=input_dim
         )
 
+        cfg.update(q_settings)
         return cfg
     
