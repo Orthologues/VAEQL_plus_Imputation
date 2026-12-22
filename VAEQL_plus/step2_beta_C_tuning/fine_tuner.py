@@ -1,13 +1,10 @@
-#!/usr/bin/env python3
-"""Fold-isolated grid-halving search for the disentangled beta-VAE."""
+"""Fold-isolated beta/C cross-validation search for the disentangled beta-VAE."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
-import sys
 from multiprocessing import cpu_count, get_context
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Sequence, Tuple
@@ -17,23 +14,13 @@ import pandas as pd
 import torch
 from sklearn.model_selection import KFold
 
-# Ensure local imports work when executed directly.
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 from VAEQL_plus.beta_DVAE.lightning_mod import BetaGausMixedDVAETrainer
 from VAEQL_plus.beta_DVAE.torch_nn import BetaGausMixedDVAE
 from VAEQL_plus.beta_DVAE.utils import BetaGausMixedDVAEUtils
 from VAEQL_plus.conf.config import (
-    CV_BETA_C_TUNING_PARAMS,
     DEFAULT_CONVERGENCE_TOLERANCE,
     DEFAULT_NUMERIC_DISCOUNT_LAMBDA,
-    DisentangledBetaVaeTuningConfig,
     _validate_convergence_tolerance,
-    _validate_granularity,
-    _validate_k_folds,
-    _validate_search_ranges,
 )
 from VAEQL_plus.conf.feat_types import FeaturesTypeDict
 from VAEQL_plus.step1_preprocessing.feat_preprocessor import OrderedFeature
@@ -488,13 +475,75 @@ def iterative_halving_search(
     return best_global
 
 
+def linear_beta_search(
+    config: Dict[str, Any],
+    data_full: np.ndarray,
+    data_missing_nan: np.ndarray,
+    data_X_mask: np.ndarray,
+    feature_specs: Sequence[OrderedFeature],
+) -> Dict[str, Any]:
+    """Evaluate an equally spaced beta grid while holding capacity C fixed."""
+    X_ref = np.asarray(data_full, dtype=np.float32)
+    X_in = np.asarray(data_missing_nan, dtype=np.float32)
+    source_mask = np.asarray(data_X_mask, dtype=np.int8)
+    feat_type_dict = config.get("features_type_dict")
+    if feat_type_dict is None:
+        raise KeyError("Missing required config key: `features_type_dict`.")
+    _validate_aligned_data(X_ref, X_in, source_mask, feature_specs, feat_type_dict)
+    if X_in.shape[0] < 100:
+        raise ValueError(
+            f"Input data must contain at least 100 rows for cross-validation; got {X_in.shape[0]}."
+        )
+    beta_min, beta_max = config["beta_range"]
+    fixed_C = float(config["fixed_C"])
+    beta_grid = np.linspace(
+        beta_min,
+        beta_max,
+        num=int(config["beta_linear_points"]),
+        dtype=np.float64,
+    )
+    print(
+        f"[Linear beta search] evaluating {len(beta_grid)} equally spaced beta values "
+        f"over [{beta_min}, {beta_max}] at fixed C={fixed_C}"
+    )
+
+    # Keep candidate-level parallelism bounded as the grid may be much larger
+    # than the four corners evaluated by one beta-C halving round.
+    results: list[dict[str, Any]] = []
+    for start in range(0, len(beta_grid), 4):
+        candidates = [
+            (float(beta), fixed_C)
+            for beta in beta_grid[start : start + 4]
+        ]
+        results.extend(
+            _run_candidates_parallel(
+                candidates,
+                config,
+                X_ref,
+                X_in,
+                source_mask,
+                feature_specs,
+            )
+        )
+
+    best_candidate = min(
+        results,
+        key=lambda result: (result["score"], result["beta"]),
+    )
+    print(
+        f"[Linear beta search done] best beta={best_candidate['beta']}, "
+        f"fixed C={fixed_C}, score={best_candidate['score']}"
+    )
+    return best_candidate
+
+
 def build_cv_matrices(
     preprocessed_dir: Path,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[OrderedFeature, ...], Dict[str, Any]]:
     """Load Step 1's output, i.e., X0, Phi, M, and feature schema for fold evaluation."""
     preprocessed_dir = Path(preprocessed_dir)
     data_df = pd.read_csv(preprocessed_dir / "preprocessed.csv")
-    feature_dict = FeaturesTypeDict.create(str(preprocessed_dir / "feature_dict.json"))
+    feature_dict = FeaturesTypeDict.create(str(preprocessed_dir / "feature_types.json"))
     source_mask = np.load(preprocessed_dir / "missingness_mask.npy", allow_pickle=False)
     with open(preprocessed_dir / "ordered_feature_specs.json", "r", encoding="utf-8") as file:
         spec_records = json.load(file)
@@ -542,145 +591,3 @@ def build_cv_matrices(
     # references; the source mask excludes placeholder-filled type-1/2 cells.
     _validate_aligned_data(X0, X0, source_mask, feature_specs, model_feat_dict)
     return X0, X0, source_mask, feature_specs, model_feat_dict
-
-
-def load_and_patch_cv_config(
-    cv_config_path: Path,
-    results_path: Path,
-) -> Dict[str, Any]:
-    with open(cv_config_path, "r", encoding="utf-8") as f:
-        config: Dict[str, Any] = json.load(f)
-    train_val_defaults = DisentangledBetaVaeTuningConfig.default_train_val_params()
-    config = {
-        "n_gmm_components": train_val_defaults["n_gmm_components"],
-        "vae_cont_lat_dim": train_val_defaults["vae_cont_lat_dim"],
-        "hidden_size_1": train_val_defaults["hidden_size_1"],
-        "hidden_size_2": train_val_defaults["hidden_size_2"],
-        "num_feat_loss_metric": train_val_defaults["num_feat_loss_metric"],
-        "numeric_discount_lambda": train_val_defaults["numeric_discount_lambda"],
-        **config,
-    }
-    config["results_path"] = str(results_path)
-
-    required = [
-        "beta_range",
-        "C_range",
-        "learning_rate",
-        "batch_size",
-        "recycles",
-        "k_folds",
-    ]
-    missing = [key for key in required if key not in config]
-    if missing:
-        raise KeyError(f"cv config missing required keys: {missing!r}")
-    budgets = config.get(
-        "halving_epoch_budgets",
-        CV_BETA_C_TUNING_PARAMS["halving_epoch_budgets"],
-    )
-    if not isinstance(budgets, (list, tuple)) or len(budgets) != 3:
-        raise ValueError(
-            "halving_epoch_budgets must contain [first_eval_epochs, max_epochs, eval_interval]."
-        )
-    config["halving_epoch_budgets"] = tuple(budgets)
-    config["beta_range"], config["C_range"] = _validate_search_ranges(
-        config["beta_range"], config["C_range"]
-    )
-    config["granularity"] = _validate_granularity(
-        config.get("granularity", CV_BETA_C_TUNING_PARAMS["granularity"])
-    )
-    imputation_count_key = next(
-        (key for key in ("num_imputations", "N", "m") if key in config),
-        None
-    )
-    if imputation_count_key is None:
-        raise KeyError(
-            "cv config must define imputation draws using `num_imputations`, `N`, or `m`."
-        )
-    config["num_imputations"] = int(config[imputation_count_key])
-    config.setdefault("halving_metric", "weighted_composite_metric")
-    config["halving_metric"] = str(config["halving_metric"]).lower()
-    if config["halving_metric"] != "weighted_composite_metric":
-        raise ValueError(
-            "Beta-C candidate selection uses the weighted composite validation metric; "
-            "set halving_metric to 'weighted_composite_metric'."
-        )
-    BetaGausMixedDVAETrainer._resolve_metric_weights(config)
-    config["recycles"] = int(config["recycles"])
-    config["convergence_tolerance"] = _validate_convergence_tolerance(
-        config.get("convergence_tolerance", DEFAULT_CONVERGENCE_TOLERANCE)
-    )
-    if not 5 <= int(config["num_imputations"]) <= 20:
-        raise ValueError("N, the number of imputation draws, must be between 5 and 20.")
-    if not 5 <= config["recycles"] <= 20:
-        raise ValueError("recycles, the number of imputation cycles, must be between 5 and 20.")
-    config["k_folds"] = _validate_k_folds(config["k_folds"])
-    return config
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Step2 beta/C grid-halving CV tuner")
-    parser.add_argument(
-        "--preprocessed_dir",
-        type=Path,
-        required=True,
-        help="Step 1 output bundle containing X0, ordered feature specs, mask, and schema",
-    )
-    parser.add_argument(
-        "--cv_config",
-        type=Path,
-        default=DisentangledBetaVaeTuningConfig.default_cv_beta_C_tuning_config_path(),
-    )
-    step_dir = REPO_ROOT / "VAEQL_plus" / "step2_beta_C_tuning"
-    parser.add_argument("--results_path", type=Path, default=step_dir / "beta_C_halving.csv")
-    parser.add_argument("--summary_json", type=Path, default=step_dir / "best_beta_C_summary.json")
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    args.results_path.parent.mkdir(parents=True, exist_ok=True)
-    args.summary_json.parent.mkdir(parents=True, exist_ok=True)
-
-    X_ref, X_in, source_mask, feature_specs, feat_type_dict = build_cv_matrices(
-        preprocessed_dir=args.preprocessed_dir,
-    )
-    config = load_and_patch_cv_config(
-        cv_config_path=args.cv_config,
-        results_path=args.results_path,
-    )
-    config["features_type_dict"] = feat_type_dict
-    config["ordered_feature_specs"] = feature_specs
-
-    best_candidate = iterative_halving_search(
-        config=config,
-        data_full=X_ref,
-        data_missing_nan=X_in,
-        data_X_mask=source_mask,
-        feature_specs=feature_specs,
-    )
-    ## MARK
-    summary = {
-        "best_beta": float(best_candidate["beta"]),
-        "best_C": float(best_candidate["C"]),
-        "best_score": float(best_candidate["score"]),
-        "halving_metric": str(best_candidate["metric"]),
-        "halving_metric_weights": best_candidate["metric_weights"],
-        "num_imputations": int(config["num_imputations"]),
-        "results_path": str(args.results_path),
-        "validation_amputation_counts": {
-            "mean_type3_cells_per_fold": best_candidate["mean_type3_cells_per_fold"],
-            "mean_type4_cells_per_fold": best_candidate["mean_type4_cells_per_fold"],
-        },
-        "mask_counts": {
-            "observed_0": int((source_mask == 0).sum()),
-            "source_missing_1": int((source_mask == 1).sum()),
-            "previously_amputed_2": int((source_mask == 2).sum()),
-        },
-    }
-    with open(args.summary_json, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-    print(json.dumps(summary, indent=2))
-
-
-if __name__ == "__main__":
-    main()

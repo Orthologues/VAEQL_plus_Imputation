@@ -1,3 +1,24 @@
+"""Feature-type transformations, synthetic amputation, and placeholder filling.
+
+Call tree::
+
+    FeaturePreprocessor(...)
+    └── preprocess()
+        ├── _validate_columns()
+        ├── _build_preprocessed_dataframe()
+        │   ├── preprocess_real_valued_features() → _transform_real() or _row_index()
+        │   ├── preprocess_positive_real_valued_features() → _transform_pos_real() or _row_index()
+        │   ├── preprocess_count_features() → _transform_count() or _row_index()
+        │   ├── preprocess_ordinal_features() → _transform_ordinal() or _row_index()
+        │   ├── preprocess_binary_features() → _transform_binary() or _row_index()
+        │   └── preprocess_categorical_features() → _transform_categorical() or _row_index()
+        ├── _apply_prefill_and_pyampute()
+        │   └── _compute_placeholder_values()  [source-missing cells]
+        ├── _fill_amputed_placeholders()
+        │   └── _compute_placeholder_values()  [newly amputed cells]
+        └── _build_ordered_feature_ordered_feats()
+"""
+
 #########################################################
 # Author： Jiawei Zhao
 # Email1: jiz@sdu.dk
@@ -19,7 +40,7 @@
 # - Ordinal features: Ordinal logit-model (unary encoding, then monotone cumulative logits in $\beta$-DVAE reconstruction)
 #   reconstructed with grouped threshold-wise binary losses after the softplus-gap ordered-logit transform;
 #   this enforces monotone cumulative probabilities for feat-ge_* columns.
-# - Binary features: Bernoulli distribution (numeric-coded values stay in {0, 1}; string categories map to canonical {0, 1} codes)
+# - Binary features: Bernoulli distribution (numeric-coded values stay in {0, 1}; declared string labels map to {0, 1} codes)
 # - Categorical features: Categorical distribution (one-hot encoding, pre-activated transform as logits, then applied with Gumbel-Softmax activation to add more stochasticity compared to Vanilla-Softmax)
 #########################################################
 
@@ -301,7 +322,7 @@ class FeaturePreprocessor:
     # Distribution: Bernoulli (binary features)
     # Transform stage here: explicit branch by observed data representation.
     # - Numeric-coded binaries map to {0, 1}
-    # - String-coded binaries map their sorted canonical labels to {0, 1}
+    # - String-coded binaries map their sorted declared labels to {0, 1}
     # This keeps the preprocessed matrix numeric for amputation and tensorization.
     def _transform_binary(self, bi_feats: Dict[str, Set[str]], spark: bool = False) -> Tuple[DataFrame, Dict[str, List[str]]]:
         cols = sorted(bi_feats.keys())
@@ -467,7 +488,6 @@ class FeaturePreprocessor:
                 proportions = np.full(len(indices), 1.0 / len(indices))
             placeholders[indices] = proportions
 
-        ## CHECKPOINT
         for feature in bi_groups:
             indices = indices_for_group(feature, [feature])
             idx = indices[0]

@@ -1,4 +1,13 @@
-"""Public, lazily loaded interface for the preprocessing step."""
+"""Public, lazily loaded interface for the preprocessing step.
+
+Call tree::
+
+    request FeaturePreprocessor or OrderedFeature from this package
+    └── __getattr__(name)
+        └── import feat_preprocessor and return the requested object
+    dir(package)
+    └── __dir__()  [list the public exports]
+"""
 
 from __future__ import annotations
 
